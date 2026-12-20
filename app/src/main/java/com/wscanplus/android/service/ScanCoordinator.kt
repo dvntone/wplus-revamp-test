@@ -76,6 +76,10 @@ data class ScanState(
     val consecutiveFailures: Int = 0,
     val accessPoints: List<EnrichedScanResult> = emptyList(),
     val liveStats: LiveSpectrumStats = LiveSpectrumStats(),
+    val readiness: com.wscanplus.android.core.WifiDiagnostics.ScanReadiness =
+        com.wscanplus.android.core.WifiDiagnostics.ScanReadiness.READY,
+    val freshApsCount: Int = 0,
+    val staleApsCount: Int = 0
 )
 
 /**
@@ -94,6 +98,7 @@ class ScanCoordinator(
     private val coroutineScope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 ) {
     private val scanMutex = Mutex()
+    private val freshnessTracker = com.wscanplus.android.core.WifiDiagnostics.ScanFreshnessTracker()
 
     private val _scanState = MutableStateFlow(ScanState())
     val scanState: StateFlow<ScanState> = _scanState.asStateFlow()
@@ -194,6 +199,11 @@ class ScanCoordinator(
             )
 
             val startTime = System.currentTimeMillis()
+            val currentReadiness = if (context != null && backend is StandardWifiScanner) {
+                com.wscanplus.android.core.WifiDiagnostics.checkReadiness(context)
+            } else {
+                com.wscanplus.android.core.WifiDiagnostics.ScanReadiness.READY
+            }
             var rawResults: List<ScanResult> = emptyList()
             var isThrottled = false
             var scanError: String? = null
@@ -201,8 +211,10 @@ class ScanCoordinator(
             try {
                 rawResults = backend.scan()
 
-                // Check for throttle condition if results are empty and standard scanner was used
-                if (backend is StandardWifiScanner && rawResults.isEmpty()) {
+                // Check for throttle condition if results are empty and standard scanner was used while ready
+                if (backend is StandardWifiScanner && rawResults.isEmpty() &&
+                    currentReadiness == com.wscanplus.android.core.WifiDiagnostics.ScanReadiness.READY
+                ) {
                     isThrottled = true
                 }
             } catch (e: CancellationException) {
@@ -299,10 +311,16 @@ class ScanCoordinator(
                     .thenByDescending { it.levelDbm }
             )
 
+            // Evaluate per-BSSID timestamp freshness to detect throttled cached scan batches
+            val freshness = freshnessTracker.evaluate(rawResults)
+            if (backend is StandardWifiScanner && freshness.isAllStale) {
+                isThrottled = true
+            }
+
             // Compute spectrum statistics
             val band24 = enrichedAps.count { it.band == "2.4 GHz" }
             val band5 = enrichedAps.count { it.band == "5 GHz" }
-            val band6 = enrichedAps.count { it.band == "6 GHz" }
+            val band6 = enrichedAps.count { it.band.startsWith("6 GHz") }
             val openCount = enrichedAps.count { it.isOpen }
             val wpa2Count = enrichedAps.count { it.isWpa2 }
             val wpa3Count = enrichedAps.count { it.isWpa3 }
@@ -331,11 +349,17 @@ class ScanCoordinator(
                 channelsInUse = topChannels
             )
 
-            val finalState = if (isThrottled) ScanExecutionState.THROTTLED else ScanExecutionState.COMPLETED
+            val finalState = when {
+                currentReadiness != com.wscanplus.android.core.WifiDiagnostics.ScanReadiness.READY -> ScanExecutionState.UNSUPPORTED
+                isThrottled -> ScanExecutionState.THROTTLED
+                else -> ScanExecutionState.COMPLETED
+            }
             val statusMsg = when {
-                isThrottled -> "Scan throttled by Android OS (using cached spectrum)"
+                currentReadiness != com.wscanplus.android.core.WifiDiagnostics.ScanReadiness.READY ->
+                    "${currentReadiness.displayName}: ${currentReadiness.actionableHint}"
+                isThrottled -> "Scan throttled by Android OS (${freshness.staleCount}/${rawResults.size} cached APs unchanged)"
                 threats.isNotEmpty() -> "Scan completed: ${aps.size} APs, ${threats.size} THREATS DETECTED"
-                else -> "AP beacon scan nominal: ${aps.size} APs visible (no beacon anomalies; over-the-air frame analysis requires monitor mode / AVF)"
+                else -> "AP beacon scan nominal: ${aps.size} APs visible (${freshness.freshCount} fresh; over-the-air frame analysis requires monitor mode / AVF)"
             }
 
             // Forward scan results to desktop companion if enabled
@@ -361,7 +385,10 @@ class ScanCoordinator(
                 consecutiveFailures = 0,
                 statusMessage = statusMsg,
                 accessPoints = enrichedAps,
-                liveStats = stats
+                liveStats = stats,
+                readiness = currentReadiness,
+                freshApsCount = freshness.freshCount,
+                staleApsCount = freshness.staleCount
             )
 
             ScanCycleResult(
@@ -413,6 +440,7 @@ class ScanCoordinator(
      */
     fun reset() {
         heuristics.reset()
+        freshnessTracker.reset()
         _scanState.value = ScanState()
     }
 

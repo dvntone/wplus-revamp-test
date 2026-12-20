@@ -27,16 +27,16 @@
   - Root scanner (`airmon-ng` / `iw dev`).
   - Standard Android Wi-Fi manager scanner.
 - **Advanced Terminal & System Integrations**:
-  - **Direct Pixel AVF Linux Terminal Access**: Direct shell interaction with Google Pixel's Android Virtualization Framework (`com.google.android.virtualmachine.terminal`) Debian/Ubuntu container for deep wireless inspections and CLI workflows.
-  - **On-Device MCP (Model Context Protocol) Bridge Server**: Embedded server exposing standardized MCP tools (`avf_run_command`, `wscan_get_threats`, `wscan_analyze_threats`, `wscan_system_status`) over localhost or LAN (port 8080) for seamless integration with CLI AI agents (Claude Code, Gemini CLI, Cursor) and terminal environments (GlassHaven, SSH Haven, Termux).
-  - **REST API Endpoints**: `/mcp` (JSON-RPC), `/api/terminal` (direct command runner), `/api/threats` (live threat JSON feed), and `/status`.
+  - **Native Pixel AVF Linux Terminal Integration**: Detects Android 17's native AVF Terminal (`com.android.virtualization.terminal` as well as legacy Pixel/AOSP Terminal packages) and communicates strictly with the Debian guest over the authenticated loopback/port-forwarded guest agent (`127.0.0.1:8766`, `scripts/avf_guest_daemon.py`) without ever substituting Android host shell output.
+  - **Authenticated Tailscale & Loopback MCP Bridge Server (`McpBridgeService`)**: Embedded JSON-RPC 2.0 MCP server (`AgentMcpServer`) hosted inside a dedicated ForegroundService so remote connections survive backgrounding on Android 14–17. Defaults to `127.0.0.1:8080`, with an opt-in Tailscale remote mode restricted strictly to Tailscale IPv4 (`100.64.0.0/10`), Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`), and loopback. All `/mcp` `tools/call` operations and `/api/*` endpoints require `Authorization: Bearer <token>` verified in constant time.
+  - **REST & MCP Endpoints**: `/mcp` (JSON-RPC 2.0), `/api/terminal` (authenticated guest command runner), `/api/threats` (authenticated live threat JSON feed), `/api/frames/deauth`, `/api/frames/eapol`, and `/health`.
   - **Shizuku Privileged ADB Service**: Elevates commands to ADB UID 2000 without requiring root; triggers privileged non-throttled scans (`cmd wifi start-scan`).
-  - **Root Access & Superuser (su)**: Detects Magisk, KernelSU, and APatch; executes elevated commands (`airmon-ng`, `iw dev`, `tcpdump`) for monitor mode and raw capture.
-  - **Wireless / ADB Debugging**: Manages USB and Wireless Debugging states, with direct shortcuts to developer options and diagnostic ADB queries.
-  - **Interactive Diagnostic Terminal**: Integrated shell runner on the Terminal tab with tabbed interface for AVF Shell, AI Agent Bridge, and System Status.
+  - **Root Access & Superuser (su)**: Detects Magisk, KernelSU, and APatch; executes elevated commands (`airmon-ng`, `iw dev`, `tcpdump`) for monitor mode and raw capture when explicitly authorized.
+  - **Wireless / ADB Debugging**: Manages USB and Wireless Debugging states, with direct shortcuts to developer options.
+  - **Interactive Diagnostic Terminal**: Integrated Integrations screen with tabs for AVF Terminal (including one-tap copyable Debian guest daemon setup), AI Agent & MCP (with 7 independent connection state chips), and System Status.
 - **Companion Mode & Cloud Sync**:
   - Push scan results to companion desktop relay over LAN/USB.
-  - Firebase Realtime Database sync.
+  - Optional Firebase sync (requires real `google-services.json`).
 
 ## Project Structure
 
@@ -44,22 +44,34 @@
 wscan+/
 ├── app/
 │   ├── src/main/java/com/wscanplus/android/
-│   │   ├── core/         # Attack heuristics, OUI lookup, exporters, AI services
+│   │   ├── core/         # Attack heuristics, Tailscale/AVF/MCP bridge, secrets, AI services
 │   │   ├── data/db/      # Room database, ThreatLog entities, DAO
-│   │   ├── service/      # Background IDS scanning service, watchdog, hardware backends
+│   │   ├── service/      # McpBridgeService, WifiScanningService, watchdog, scanner backends
 │   │   ├── ui/           # Jetpack Compose UI (Screens, Theme, Components)
 │   │   ├── MainActivity.kt
 │   │   └── WscanPlusApplication.kt
-│   ├── src/main/res/     # Drawables, mipmaps, strings, XML resources
+│   ├── src/test/         # JVM unit and loopback TCP/HTTP integration tests
 │   └── build.gradle.kts
+├── scripts/
+│   └── avf_guest_daemon.py  # Zero-dependency Python 3 authenticated Debian guest daemon (port 8766)
 ├── gradle/
 │   └── libs.versions.toml
 ├── build.gradle.kts
 └── settings.gradle.kts
 ```
 
-## Build & Run
+## Build & Verify
 
 ```bash
-gradle assembleDebug
+# Run unit and loopback socket integration tests
+./gradlew :app:testDebugUnitTest --rerun-tasks
+
+# Assemble Debug APK (app/build/outputs/apk/debug/app-debug.apk)
+./gradlew :app:assembleDebug
+
+# Verify Debian guest daemon syntax
+python3 -m py_compile scripts/avf_guest_daemon.py
 ```
+
+See `BUILD_STATUS.md` and `KNOWN_ISSUES.md` for verified test evidence, setup steps for Pixel 10 Pro XL (Android 17), and current platform limitations.
+

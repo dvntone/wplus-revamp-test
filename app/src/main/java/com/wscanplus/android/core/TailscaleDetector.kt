@@ -64,10 +64,11 @@ object TailscaleDetector {
             Log.w(TAG, "Error enumerating network interfaces for Tailscale: ${e.message}")
         }
 
-        val isConnected = tailscaleIpv4 != null || (isVpnActive && isInstalled)
+        val isConnected = tailscaleIpv4 != null || tailscaleIpv6 != null
         val msg = when {
             tailscaleIpv4 != null -> "Connected to Tailnet: $tailscaleIpv4 (${ifaceName ?: "vpn"})"
-            isVpnActive && isInstalled -> "Tailscale VPN Active (resolving tailnet address...)"
+            tailscaleIpv6 != null -> "Connected to Tailnet (IPv6): $tailscaleIpv6 (${ifaceName ?: "vpn"})"
+            isVpnActive && isInstalled -> "VPN active, but no Tailscale IP (100.64.0.0/10) assigned"
             isInstalled -> "Tailscale installed, but VPN not connected"
             else -> "Tailscale not detected on device"
         }
@@ -82,6 +83,12 @@ object TailscaleDetector {
             statusMessage = msg
         )
     }
+
+    fun formatHostForUrl(ip: String): String =
+        if (ip.contains(":") && !ip.startsWith("[")) "[$ip]" else ip
+
+    fun getPreferredTailscaleIp(status: TailscaleStatus): String? =
+        status.tailscaleIpv4 ?: status.tailscaleIpv6
 
     /**
      * Checks if a network address falls inside the Tailscale CGNAT range 100.64.0.0/10.

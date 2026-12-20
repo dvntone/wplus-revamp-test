@@ -7,8 +7,8 @@ import com.wscanplus.android.data.db.ThreatLog
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.OutputStreamWriter
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -79,6 +79,25 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
     fun isServerRunning(): Boolean = isRunning.get()
 
     /**
+     * Clears tracked authenticated client metadata (invoked when rotating the MCP bearer token).
+     */
+    fun clearAuthenticatedClient() {
+        lastAuthenticatedClient = null
+        lastAuthenticatedTimestamp = 0L
+    }
+
+    /**
+     * Evaluates whether an MCP tool is permitted under the active [AppPreferences.McpPermissionMode].
+     */
+    fun isToolAllowedInMode(toolName: String, mode: AppPreferences.McpPermissionMode): Boolean {
+        return when (mode) {
+            AppPreferences.McpPermissionMode.READ_ONLY -> toolName in READ_ONLY_TOOLS
+            AppPreferences.McpPermissionMode.GUARDED -> toolName in READ_ONLY_TOOLS || toolName in GUARDED_MUTATION_TOOLS
+            AppPreferences.McpPermissionMode.FULL -> true
+        }
+    }
+
+    /**
      * Start the on-device MCP / REST bridge server.
      * When [allowRemote] is false (default), binds strictly to loopback 127.0.0.1.
      * When [allowRemote] is true, binds to 0.0.0.0 while enforcing Tailscale CGNAT IP allowlist filtering.
@@ -91,8 +110,13 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
 
         lastError = null
         return try {
-            val bindHost = if (allowRemote) "0.0.0.0" else "127.0.0.1"
-            val socket = ServerSocket(port, 50, InetAddress.getByName(bindHost))
+            val bindHost = if (allowRemote) "0.0.0.0 / ::" else "127.0.0.1"
+            val socket = if (allowRemote) {
+                // Wildcard dual-stack bind accepts both Tailscale IPv4 (100.64.0.0/10) and IPv6 ULA (fd7a:115c:a1e0::/48)
+                ServerSocket(port, 50)
+            } else {
+                ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"))
+            }
             serverSocket = socket
             isRunning.set(true)
             isRemoteModeActive = allowRemote
@@ -143,7 +167,7 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
     }
 
     /**
-     * Validates an authorization token against the secure persistent secret in AppPreferences.
+     * Validates an authorization token in constant time against the secure persistent secret in AppPreferences.
      */
     fun validateToken(tokenCandidate: String?): Boolean {
         if (tokenCandidate.isNullOrBlank()) return false
@@ -153,7 +177,29 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
             .removePrefix("Bearer ")
             .removePrefix("bearer ")
             .trim()
-        return clean.isNotEmpty() && clean == expected
+        return AppPreferences.constantTimeEquals(clean, expected)
+    }
+
+    /**
+     * Reads a CRLF-terminated HTTP header line from a raw byte stream without over-buffering into the body.
+     */
+    private fun readHttpLine(input: BufferedInputStream, maxBytes: Int): String? {
+        val baos = ByteArrayOutputStream()
+        var prev = -1
+        while (baos.size() < maxBytes) {
+            val b = input.read()
+            if (b == -1) {
+                return if (baos.size() == 0) null else baos.toString(Charsets.UTF_8.name())
+            }
+            if (b == '\n'.code) {
+                val raw = baos.toByteArray()
+                val len = if (prev == '\r'.code && raw.isNotEmpty()) raw.size - 1 else raw.size
+                return String(raw, 0, len, Charsets.UTF_8)
+            }
+            baos.write(b)
+            prev = b
+        }
+        throw IllegalArgumentException("HTTP header line exceeded maximum length")
     }
 
     /**
@@ -162,9 +208,9 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
     private suspend fun handleClient(client: Socket) = withContext(Dispatchers.IO) {
         var clientOrigin: String? = null
         try {
-            // Enforce Tailscale and loopback network boundary
+            // Enforce Tailscale and loopback network boundary using the active bound mode
             val remoteAddr = client.inetAddress
-            val allowRemote = isRemoteModeActive || AppPreferences.isMcpAllowRemoteEnabled(context)
+            val allowRemote = isRemoteModeActive
             if (!TailscaleDetector.isAuthorizedClientAddress(remoteAddr, allowRemote)) {
                 Log.w(TAG, "Rejected unauthorized origin connection attempt from ${remoteAddr.hostAddress} (remoteAllowed=$allowRemote)")
                 client.close()
@@ -172,53 +218,80 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
             }
 
             client.soTimeout = 15000
-            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+            val input = BufferedInputStream(client.getInputStream())
             val out = OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8)
 
-            val requestLine = reader.readLine() ?: return@withContext
+            val requestLine = try {
+                readHttpLine(input, MAX_HEADER_LINE_BYTES)
+            } catch (_: IllegalArgumentException) {
+                sendResponse(out, 414, "URI Too Long", "application/json", """{"error":"Request line too long"}""", null)
+                return@withContext
+            } ?: return@withContext
+
             val parts = requestLine.split(" ")
             if (parts.size < 2) return@withContext
 
             val method = parts[0].uppercase()
             val rawPath = parts[1]
             val path = rawPath.substringBefore("?")
-            val query = if (rawPath.contains("?")) rawPath.substringAfter("?") else ""
-            val queryParams = if (query.isNotBlank()) {
-                query.split("&").mapNotNull {
-                    val kv = it.split("=", limit = 2)
-                    if (kv.size == 2) kv[0] to java.net.URLDecoder.decode(kv[1], "UTF-8") else null
-                }.toMap()
-            } else emptyMap()
 
-            // Read headers
+            // Read headers with total header count/size cap
             var contentLength = 0
+            var invalidContentLength = false
             val headers = mutableMapOf<String, String>()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                if (line.isNullOrBlank()) break
-                val colonIdx = line!!.indexOf(':')
+            var headerBytes = requestLine.length
+            var headerCount = 0
+            while (true) {
+                val line = try {
+                    readHttpLine(input, MAX_HEADER_LINE_BYTES)
+                } catch (_: IllegalArgumentException) {
+                    sendResponse(out, 431, "Request Header Fields Too Large", "application/json", """{"error":"Header too large"}""", null)
+                    return@withContext
+                } ?: break
+                if (line.isEmpty()) break
+                headerBytes += line.length
+                headerCount++
+                if (headerBytes > MAX_TOTAL_HEADER_BYTES || headerCount > MAX_HEADER_COUNT) {
+                    sendResponse(out, 431, "Request Header Fields Too Large", "application/json", """{"error":"Headers exceed limit"}""", null)
+                    return@withContext
+                }
+                val colonIdx = line.indexOf(':')
                 if (colonIdx > 0) {
-                    val k = line!!.substring(0, colonIdx).trim().lowercase()
-                    val v = line!!.substring(colonIdx + 1).trim()
+                    val k = line.substring(0, colonIdx).trim().lowercase()
+                    val v = line.substring(colonIdx + 1).trim()
                     headers[k] = v
                     if (k == "content-length") {
-                        contentLength = v.toIntOrNull() ?: 0
+                        val parsed = v.toIntOrNull()
+                        if (parsed == null || parsed < 0) {
+                            invalidContentLength = true
+                        } else {
+                            contentLength = parsed
+                        }
                     }
                 }
             }
 
             clientOrigin = headers["origin"]
 
-            // Read body
+            if (invalidContentLength) {
+                sendResponse(out, 400, "Bad Request", "application/json", """{"error":"Invalid Content-Length header"}""", clientOrigin)
+                return@withContext
+            }
+            if (contentLength > MAX_BODY_BYTES) {
+                sendResponse(out, 413, "Payload Too Large", "application/json", """{"error":"Request body exceeds $MAX_BODY_BYTES byte limit"}""", clientOrigin)
+                return@withContext
+            }
+
+            // Read exact Content-Length bytes (UTF-8 safe)
             val body = if (contentLength > 0) {
-                val chars = CharArray(contentLength)
+                val buf = ByteArray(contentLength)
                 var readTotal = 0
                 while (readTotal < contentLength) {
-                    val r = reader.read(chars, readTotal, contentLength - readTotal)
+                    val r = input.read(buf, readTotal, contentLength - readTotal)
                     if (r == -1) break
                     readTotal += r
                 }
-                String(chars, 0, readTotal)
+                String(buf, 0, readTotal, Charsets.UTF_8)
             } else ""
 
             val bodyJson = if (body.isNotBlank()) {
@@ -234,12 +307,11 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
             lastQueryTimestamp = System.currentTimeMillis()
             totalQueriesHandled++
 
-            // Security check: Validate Bearer token on sensitive endpoints
+            // Security check: Accept tokens ONLY via HTTP headers or request body (never URL query strings)
             val authHeader = headers["authorization"] ?: headers["x-mcp-token"] ?: ""
-            val queryToken = queryParams["token"] ?: queryParams["authToken"]
             val bodyToken = bodyJson?.optString("token")?.ifBlank { null }
                 ?: bodyJson?.optString("authToken")?.ifBlank { null }
-            val candidateToken = authHeader.ifBlank { queryToken ?: "" }.ifBlank { bodyToken ?: "" }
+            val candidateToken = authHeader.ifBlank { bodyToken ?: "" }
 
             val isAuthorized = validateToken(candidateToken)
             if (isAuthorized) {
@@ -248,23 +320,115 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
             }
 
             when {
-                // Public Health Check
+                // Lightweight Health Check (minimal liveness info; detailed state requires auth on /status)
                 path == "/health" && method == "GET" -> {
                     lastQuerySummary = "REST: /health"
                     val tailscale = TailscaleDetector.detect(context)
                     val resp = JSONObject().apply {
                         put("status", "UP")
                         put("loopbackOnly", !isRemoteModeActive)
-                        put("bindAddress", activeBoundAddress)
                         put("remoteModeActive", isRemoteModeActive)
                         put("tailscaleConnected", tailscale.isConnected)
-                        put("tailscaleIp", tailscale.tailscaleIpv4)
                         put("authRequired", true)
                     }
                     sendResponse(out, 200, "OK", "application/json", resp.toString(), clientOrigin)
                 }
 
-                // Public Read-Only System Status
+                // MCP Endpoint: JSON-RPC 2.0 (allows discovery, but all tools/call strictly check token)
+                path == "/mcp" || path == "/rpc" -> {
+                    lastQuerySummary = "MCP Protocol Request"
+                    val responseJson = handleMcpRequest(body, isAuthorized, remoteAddr.hostAddress)
+                    sendResponse(out, 200, "OK", "application/json", responseJson, clientOrigin)
+                }
+
+                // REST: Terminal execution in AVF or selected backend (Strictly Authenticated)
+                path == "/api/terminal" && method == "POST" -> {
+                    lastQuerySummary = "REST: /api/terminal"
+                    val reqJson = bodyJson ?: JSONObject()
+                    val inlineToken = reqJson.optString("token").ifBlank { reqJson.optString("authToken") }
+                    val isTerminalAuthorized = isAuthorized || validateToken(inlineToken)
+
+                    if (!isTerminalAuthorized) {
+                        Log.w(TAG, "Unauthorized /api/terminal invocation attempt from ${client.inetAddress.hostAddress}")
+                        val errResp = JSONObject().apply {
+                            put("success", false)
+                            put("exitCode", 401)
+                            put("error", "Unauthorized: Valid authorization token required for command execution. Provide Authorization: Bearer <token> or 'token' in request body.")
+                            put("status", 401)
+                        }
+                        sendResponse(out, 401, "Unauthorized", "application/json", errResp.toString(), clientOrigin)
+                        return@withContext
+                    }
+                    lastAuthenticatedClient = remoteAddr.hostAddress
+                    lastAuthenticatedTimestamp = System.currentTimeMillis()
+
+                    val permissionMode = AppPreferences.getMcpPermissionMode(context)
+                    if (permissionMode != AppPreferences.McpPermissionMode.FULL) {
+                        val resp = JSONObject().apply {
+                            put("success", false)
+                            put("exitCode", 403)
+                            put("output", "")
+                            put("error", "Raw shell execution via /api/terminal requires FULL remote session permission mode (current mode: ${permissionMode.displayName}).")
+                            put("permissionMode", permissionMode.id)
+                            put("status", 403)
+                        }
+                        sendResponse(out, 403, "Forbidden", "application/json", resp.toString(), clientOrigin)
+                        return@withContext
+                    }
+
+                    val cmd = reqJson.optString("command", "uname -a")
+                    val backendName = reqJson.optString("backend", "PIXEL_AVF")
+                    val backend = try {
+                        IntegrationsManager.ExecutionBackend.valueOf(backendName.uppercase())
+                    } catch (_: Exception) {
+                        IntegrationsManager.ExecutionBackend.PIXEL_AVF
+                    }
+
+                    val allowRoot = AppPreferences.isMcpAllowRootEnabled(context)
+                    // Enforce policy: Root execution over MCP must be explicitly enabled
+                    if (backend == IntegrationsManager.ExecutionBackend.ROOT && !allowRoot) {
+                        val resp = JSONObject().apply {
+                            put("success", false)
+                            put("exitCode", 403)
+                            put("output", "")
+                            put("error", "Root command execution via MCP is disabled by default for device security. Enable in Settings.")
+                            put("backend", backend.displayName)
+                            put("status", 403)
+                        }
+                        sendResponse(out, 403, "Forbidden", "application/json", resp.toString(), clientOrigin)
+                        return@withContext
+                    }
+
+                    val res = IntegrationsManager.executeDiagnostic(
+                        context = context,
+                        backend = backend,
+                        command = cmd,
+                        allowRoot = allowRoot,
+                        allowHostShellFallback = false
+                    )
+                    val resp = JSONObject().apply {
+                        put("success", res.success)
+                        put("exitCode", res.exitCode)
+                        put("output", res.output)
+                        put("error", res.error ?: "")
+                        put("command", cmd)
+                        put("backend", backend.displayName)
+                    }
+                    sendResponse(out, 200, "OK", "application/json", resp.toString(), clientOrigin)
+                }
+
+                // All other API endpoints (including /status) require isAuthorized
+                !isAuthorized -> {
+                    Log.w(TAG, "Unauthorized request attempt to $path from ${client.inetAddress.hostAddress}")
+                    val errResp = JSONObject().apply {
+                        put("error", "Unauthorized")
+                        put("message", "Valid Bearer token required. Configure Authorization: Bearer <token>")
+                        put("status", 401)
+                    }
+                    sendResponse(out, 401, "Unauthorized", "application/json", errResp.toString(), clientOrigin)
+                }
+
+                // Authenticated System Status
                 (path == "/status" || path == "/api/status") && method == "GET" -> {
                     lastQuerySummary = "REST: /status"
                     val pixelAvf = IntegrationsManager.getPixelAvfInfo(context)
@@ -289,6 +453,8 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                             put("statusMessage", tailscale.statusMessage)
                         })
                         put("authRequired", true)
+                        put("permissionMode", AppPreferences.getMcpPermissionMode(context).id)
+                        put("activeSessionCount", LinuxEnvironmentService.getActiveSessions().size)
                         put("lastAuthenticatedClient", lastAuthenticatedClient ?: "none")
                         put("pixelAvf", JSONObject().apply {
                             put("isPixel", pixelAvf.isPixelDevice)
@@ -314,80 +480,127 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                     sendResponse(out, 200, "OK", "application/json", resp.toString(), clientOrigin)
                 }
 
-                // MCP Endpoint: JSON-RPC 2.0 (allows discovery, but command execution strictly checks token)
-                path == "/mcp" || path == "/rpc" -> {
-                    lastQuerySummary = "MCP Protocol Request"
-                    val responseJson = handleMcpRequest(body, isAuthorized)
-                    sendResponse(out, 200, "OK", "application/json", responseJson, clientOrigin)
-                }
-
-                // REST: Terminal execution in AVF or selected backend (Strictly Authenticated)
-                path == "/api/terminal" && method == "POST" -> {
-                    lastQuerySummary = "REST: /api/terminal"
-                    val reqJson = bodyJson ?: JSONObject()
-                    val inlineToken = reqJson.optString("token").ifBlank { reqJson.optString("authToken") }
-                    val isTerminalAuthorized = isAuthorized || validateToken(inlineToken)
-
-                    if (!isTerminalAuthorized) {
-                        Log.w(TAG, "Unauthorized /api/terminal invocation attempt from ${client.inetAddress.hostAddress}")
-                        val errResp = JSONObject().apply {
-                            put("success", false)
-                            put("exitCode", 401)
-                            put("error", "Unauthorized: Valid authorization token required for command execution. Provide Authorization: Bearer <token> or 'token' in request body.")
-                            put("status", 401)
-                        }
-                        sendResponse(out, 401, "Unauthorized", "application/json", errResp.toString(), clientOrigin)
-                        return@withContext
+                // REST: Remote Session List (Authenticated, allowed in all permission modes)
+                path == "/api/sessions" && method == "GET" -> {
+                    lastQuerySummary = "REST: /api/sessions"
+                    val sessions = LinuxEnvironmentService.getActiveSessions()
+                    val now = System.currentTimeMillis()
+                    val arr = JSONArray()
+                    sessions.forEach { s ->
+                        arr.put(JSONObject().apply {
+                            put("sessionId", s.sessionId)
+                            put("toolId", s.toolId)
+                            put("sessionName", s.sessionName)
+                            put("pid", s.pid ?: JSONObject.NULL)
+                            put("executionChannel", s.executionChannel)
+                            put("isRunning", s.isRunning)
+                            put("uptimeSeconds", ((now - s.startTimeMs).coerceAtLeast(0L)) / 1000L)
+                        })
                     }
-
-                    val cmd = reqJson.optString("command", "uname -a")
-                    val backendName = reqJson.optString("backend", "PIXEL_AVF")
-                    val backend = try {
-                        IntegrationsManager.ExecutionBackend.valueOf(backendName.uppercase())
-                    } catch (_: Exception) {
-                        IntegrationsManager.ExecutionBackend.PIXEL_AVF
-                    }
-
-                    // Enforce policy: Root execution over MCP must be explicitly enabled
-                    if (backend == IntegrationsManager.ExecutionBackend.ROOT && !AppPreferences.isMcpAllowRootEnabled(context)) {
-                        val resp = JSONObject().apply {
-                            put("success", false)
-                            put("exitCode", 403)
-                            put("output", "")
-                            put("error", "Root command execution via MCP is disabled by default for device security. Enable in Settings.")
-                            put("backend", backend.displayName)
-                            put("status", 403)
-                        }
-                        sendResponse(out, 403, "Forbidden", "application/json", resp.toString(), clientOrigin)
-                        return@withContext
-                    }
-
-                    val res = IntegrationsManager.executeDiagnostic(context, backend, cmd)
                     val resp = JSONObject().apply {
-                        put("success", res.success)
-                        put("exitCode", res.exitCode)
-                        put("output", res.output)
-                        put("error", res.error ?: "")
-                        put("command", cmd)
-                        put("backend", backend.displayName)
+                        put("count", sessions.size)
+                        put("permissionMode", AppPreferences.getMcpPermissionMode(context).id)
+                        put("sessions", arr)
                     }
                     sendResponse(out, 200, "OK", "application/json", resp.toString(), clientOrigin)
                 }
 
-                // All other API endpoints require isAuthorized
-                !isAuthorized -> {
-                    Log.w(TAG, "Unauthorized request attempt to $path from ${client.inetAddress.hostAddress}")
-                    val errResp = JSONObject().apply {
-                        put("error", "Unauthorized")
-                        put("message", "Valid Bearer token required. Configure Authorization: Bearer <token>")
-                        put("status", 401)
+                // REST: Start Remote Guest Tool Session (Requires GUARDED or FULL mode)
+                path == "/api/sessions/start" && method == "POST" -> {
+                    lastQuerySummary = "REST: /api/sessions/start"
+                    val mode = AppPreferences.getMcpPermissionMode(context)
+                    if (mode == AppPreferences.McpPermissionMode.READ_ONLY) {
+                        val err = JSONObject().apply {
+                            put("success", false)
+                            put("error", "Starting remote sessions is blocked in Read-Only permission mode.")
+                            put("permissionMode", mode.id)
+                            put("status", 403)
+                        }
+                        sendResponse(out, 403, "Forbidden", "application/json", err.toString(), clientOrigin)
+                        return@withContext
                     }
-                    sendResponse(out, 401, "Unauthorized", "application/json", errResp.toString(), clientOrigin)
+                    val reqJson = bodyJson ?: JSONObject()
+                    val toolId = reqJson.optString("toolId", "").trim()
+                    val sessionName = reqJson.optString("sessionName", toolId.ifBlank { "remote-session" }).trim()
+                    val argsArr = reqJson.optJSONArray("arguments")
+                    val argsList = mutableListOf<String>()
+                    if (argsArr != null) {
+                        for (i in 0 until argsArr.length()) {
+                            argsList.add(argsArr.optString(i))
+                        }
+                    }
+                    if (toolId.isBlank()) {
+                        sendResponse(out, 400, "Bad Request", "application/json", """{"success":false,"error":"toolId is required"}""", clientOrigin)
+                        return@withContext
+                    }
+                    val verifiedToken = AppPreferences.getOrCreateMcpAuthToken(context)
+                    val session = LinuxEnvironmentService.startToolSession(
+                        context = context,
+                        toolId = toolId,
+                        arguments = argsList,
+                        sessionName = sessionName,
+                        authToken = verifiedToken
+                    )
+                    val resp = JSONObject().apply {
+                        put("success", session.isRunning)
+                        put("sessionId", session.sessionId)
+                        put("toolId", session.toolId)
+                        put("sessionName", session.sessionName)
+                        put("pid", session.pid ?: JSONObject.NULL)
+                        put("executionChannel", session.executionChannel)
+                    }
+                    val statusCode = if (session.isRunning) 200 else if (session.executionChannel == "SANDBOX_VALIDATOR") 403 else 502
+                    val statusText = when (statusCode) {
+                        200 -> "OK"
+                        403 -> "Forbidden"
+                        else -> "Bad Gateway"
+                    }
+                    sendResponse(out, statusCode, statusText, "application/json", resp.toString(), clientOrigin)
+                }
+
+                // REST: Stop Remote Guest Tool Session by ID (Requires GUARDED or FULL mode)
+                path == "/api/sessions/stop" && method == "POST" -> {
+                    lastQuerySummary = "REST: /api/sessions/stop"
+                    val mode = AppPreferences.getMcpPermissionMode(context)
+                    if (mode == AppPreferences.McpPermissionMode.READ_ONLY) {
+                        val err = JSONObject().apply {
+                            put("success", false)
+                            put("error", "Stopping remote sessions is blocked in Read-Only permission mode.")
+                            put("permissionMode", mode.id)
+                            put("status", 403)
+                        }
+                        sendResponse(out, 403, "Forbidden", "application/json", err.toString(), clientOrigin)
+                        return@withContext
+                    }
+                    val reqJson = bodyJson ?: JSONObject()
+                    val sessionId = reqJson.optString("sessionId", "").trim()
+                    if (sessionId.isBlank()) {
+                        sendResponse(out, 400, "Bad Request", "application/json", """{"success":false,"error":"sessionId is required"}""", clientOrigin)
+                        return@withContext
+                    }
+                    val verifiedToken = AppPreferences.getOrCreateMcpAuthToken(context)
+                    val stopped = LinuxEnvironmentService.stopToolSession(context, sessionId, verifiedToken)
+                    val resp = JSONObject().apply {
+                        put("success", stopped)
+                        put("sessionId", sessionId)
+                    }
+                    sendResponse(out, if (stopped) 200 else 404, if (stopped) "OK" else "Not Found", "application/json", resp.toString(), clientOrigin)
+                }
+
+                // REST: Real Device Wi-Fi Scan Readiness & Capabilities Diagnostics
+                path == "/api/wifi/diagnostics" && method == "GET" -> {
+                    lastQuerySummary = "REST: /api/wifi/diagnostics"
+                    val report = WifiDiagnostics.collect(context)
+                    sendResponse(out, 200, "OK", "application/json", report.toJson().toString(), clientOrigin)
                 }
 
                 // REST: Ingest raw or parsed Deauth frames from Kismet / tshark / AVF
                 path == "/api/frames/deauth" && method == "POST" -> {
                     lastQuerySummary = "REST: /api/frames/deauth"
+                    if (AppPreferences.getMcpPermissionMode(context) == AppPreferences.McpPermissionMode.READ_ONLY) {
+                        sendResponse(out, 403, "Forbidden", "application/json", """{"error":"Frame ingestion blocked in Read-Only mode","status":403}""", clientOrigin)
+                        return@withContext
+                    }
                     val reqJson = bodyJson ?: JSONObject()
                     val src = reqJson.optString("sourceMac")
                     val dest = reqJson.optString("destMac", "ff:ff:ff:ff:ff:ff")
@@ -412,6 +625,10 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                 // REST: Ingest EAPOL handshake frames from Kismet / tshark / AVF
                 path == "/api/frames/eapol" && method == "POST" -> {
                     lastQuerySummary = "REST: /api/frames/eapol"
+                    if (AppPreferences.getMcpPermissionMode(context) == AppPreferences.McpPermissionMode.READ_ONLY) {
+                        sendResponse(out, 403, "Forbidden", "application/json", """{"error":"Frame ingestion blocked in Read-Only mode","status":403}""", clientOrigin)
+                        return@withContext
+                    }
                     val reqJson = bodyJson ?: JSONObject()
                     val src = reqJson.optString("sourceMac")
                     val bssid = reqJson.optString("bssid")
@@ -465,7 +682,7 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                         404,
                         "Not Found",
                         "application/json",
-                        JSONObject().apply { put("error", "Endpoint not found. Use /mcp, /api/terminal, /api/threats, /api/frames/deauth, /api/frames/eapol, /status, or /health") }.toString(),
+                        JSONObject().apply { put("error", "Endpoint not found. Use /mcp, /api/terminal, /api/sessions, /api/sessions/start, /api/sessions/stop, /api/wifi/diagnostics, /api/threats, /api/frames/deauth, /api/frames/eapol, /status, or /health") }.toString(),
                         clientOrigin
                     )
                 }
@@ -480,7 +697,11 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
     /**
      * Handle Model Context Protocol (MCP) JSON-RPC 2.0 requests.
      */
-    suspend fun handleMcpRequest(body: String, isRequestAuthorized: Boolean = false): String {
+    suspend fun handleMcpRequest(
+        body: String,
+        isRequestAuthorized: Boolean = false,
+        clientAddress: String? = null
+    ): String {
         val json = try { JSONObject(body) } catch (e: Exception) {
             return makeRpcError(null, -32700, "Parse error: ${e.message}")
         }
@@ -644,6 +865,58 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                             put("required", JSONArray().apply { put("sourceMac"); put("bssid"); put("messageNumber") })
                         })
                     })
+
+                    // Tool 10: wscan_session_start
+                    put(JSONObject().apply {
+                        put("name", "wscan_session_start")
+                        put("description", "Start a tracked, allowlisted Debian guest background tool session with verified PID tracking. Requires GUARDED or FULL mode.")
+                        put("inputSchema", JSONObject().apply {
+                            put("type", "object")
+                            put("properties", JSONObject().apply {
+                                put("toolId", JSONObject().apply { put("type", "string"); put("description", "Allowlisted Linux binary name (e.g. 'tcpdump', 'tshark', 'iw')") })
+                                put("arguments", JSONObject().apply {
+                                    put("type", "array")
+                                    put("items", JSONObject().apply { put("type", "string") })
+                                    put("description", "Validated argument vector")
+                                })
+                                put("sessionName", JSONObject().apply { put("type", "string"); put("description", "Human-readable session label") })
+                            })
+                            put("required", JSONArray().apply { put("toolId") })
+                        })
+                    })
+
+                    // Tool 11: wscan_session_list
+                    put(JSONObject().apply {
+                        put("name", "wscan_session_list")
+                        put("description", "List active tracked remote guest tool sessions with PID, channel, and uptime.")
+                        put("inputSchema", JSONObject().apply {
+                            put("type", "object")
+                            put("properties", JSONObject())
+                        })
+                    })
+
+                    // Tool 12: wscan_session_stop
+                    put(JSONObject().apply {
+                        put("name", "wscan_session_stop")
+                        put("description", "Stop a specific tracked remote guest tool session by sessionId using targeted PID termination.")
+                        put("inputSchema", JSONObject().apply {
+                            put("type", "object")
+                            put("properties", JSONObject().apply {
+                                put("sessionId", JSONObject().apply { put("type", "string"); put("description", "Active sessionId returned by wscan_session_start or wscan_session_list") })
+                            })
+                            put("required", JSONArray().apply { put("sessionId") })
+                        })
+                    })
+
+                    // Tool 13: wscan_wifi_diagnostics
+                    put(JSONObject().apply {
+                        put("name", "wscan_wifi_diagnostics")
+                        put("description", "Collect real device Wi-Fi scan readiness (Location Services toggle, Wi-Fi state, permissions, throttle state, and API capability tier).")
+                        put("inputSchema", JSONObject().apply {
+                            put("type", "object")
+                            put("properties", JSONObject())
+                        })
+                    })
                 }
 
                 JSONObject().apply {
@@ -660,7 +933,7 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                 val arguments = params.optJSONObject("arguments") ?: JSONObject()
                 val paramToken = params.optString("token").ifBlank { params.optString("authToken") }
                 val effectiveAuth = isRequestAuthorized || validateToken(paramToken)
-                executeToolCall(id, toolName, arguments, effectiveAuth)
+                executeToolCall(id, toolName, arguments, effectiveAuth, clientAddress)
             }
 
             else -> {
@@ -669,24 +942,58 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
         }
     }
 
-    suspend fun executeToolCall(id: Any?, toolName: String, args: JSONObject, isRequestAuthorized: Boolean = false): String {
+    suspend fun executeToolCall(
+        id: Any?,
+        toolName: String,
+        args: JSONObject,
+        isRequestAuthorized: Boolean = false,
+        clientAddress: String? = null
+    ): String {
         val startMs = System.currentTimeMillis()
+        val argToken = args.optString("token").ifBlank { args.optString("authToken") }
+        val isToolAuthorized = isRequestAuthorized || validateToken(argToken)
+
+        // Zero-trust gate: ALL MCP tool calls require valid authentication (read, telemetry, ingestion, and execution)
+        if (!isToolAuthorized) {
+            Log.w(TAG, "Unauthorized MCP tools/call '$toolName' invocation rejected")
+            recordActivity(
+                clientName = "CLI Agent",
+                toolName = toolName,
+                latencyMs = System.currentTimeMillis() - startMs,
+                status = "error",
+                summary = "Rejected unauthorized tool invocation"
+            )
+            return makeRpcError(
+                id,
+                -32001,
+                "Unauthorized: Valid authorization token required for MCP tool execution. Provide Authorization: Bearer <token> header or token parameter."
+            )
+        }
+        if (!clientAddress.isNullOrBlank()) {
+            lastAuthenticatedClient = clientAddress
+            lastAuthenticatedTimestamp = System.currentTimeMillis()
+        }
+
+        // Enforce remote session permission mode (READ_ONLY / GUARDED / FULL)
+        val permissionMode = AppPreferences.getMcpPermissionMode(context)
+        if (!isToolAllowedInMode(toolName, permissionMode)) {
+            Log.w(TAG, "Blocked MCP tool '$toolName' under permission mode ${permissionMode.id}")
+            recordActivity(
+                clientName = clientAddress ?: "CLI Agent",
+                toolName = toolName,
+                latencyMs = System.currentTimeMillis() - startMs,
+                status = "blocked",
+                summary = "Blocked by ${permissionMode.displayName} mode"
+            )
+            return makeRpcError(
+                id,
+                -32003,
+                "Forbidden: Tool '$toolName' is not permitted in ${permissionMode.displayName} remote session mode. Switch mode in wscan+ Integrations -> AI Agent & MCP."
+            )
+        }
+
         val result = when (toolName) {
             "avf_run_command" -> {
-                val argToken = args.optString("token").ifBlank { args.optString("authToken") }
-                val isCommandAuthorized = isRequestAuthorized || validateToken(argToken)
-
-                if (!isCommandAuthorized) {
-                    Log.w(TAG, "Unauthorized avf_run_command invocation rejected")
-                    recordActivity(
-                        clientName = "CLI Agent",
-                        toolName = toolName,
-                        latencyMs = System.currentTimeMillis() - startMs,
-                        status = "error",
-                        summary = "Rejected unauthorized command execution"
-                    )
-                    return makeRpcError(id, -32001, "Unauthorized: Valid authorization token required for command execution. Provide token in arguments or Authorization: Bearer <token> header.")
-                }
 
                 val cmd = args.optString("command", "")
                 val backendStr = args.optString("backend", "PIXEL_AVF")
@@ -700,11 +1007,18 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                     return makeRpcError(id, -32602, "Command parameter cannot be blank")
                 }
 
-                if (backend == IntegrationsManager.ExecutionBackend.ROOT && !AppPreferences.isMcpAllowRootEnabled(context)) {
+                val allowRoot = AppPreferences.isMcpAllowRootEnabled(context)
+                if (backend == IntegrationsManager.ExecutionBackend.ROOT && !allowRoot) {
                     return makeRpcError(id, -32003, "Root execution via MCP is disabled by default for device security. Enable in Settings.")
                 }
 
-                val res = IntegrationsManager.executeDiagnostic(context, backend, cmd)
+                val res = IntegrationsManager.executeDiagnostic(
+                    context = context,
+                    backend = backend,
+                    command = cmd,
+                    allowRoot = allowRoot,
+                    allowHostShellFallback = false
+                )
                 val text = buildString {
                     appendLine("Command: $cmd")
                     appendLine("Backend: ${backend.displayName}")
@@ -783,6 +1097,8 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                 val text = buildString {
                     appendLine("=== WSCAN+ SYSTEM & INTEGRATIONS STATUS ===")
                     appendLine("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (${pixelAvf.androidVersion})")
+                    appendLine("Remote Permission Mode: ${permissionMode.displayName} (${permissionMode.id})")
+                    appendLine("Active Remote Sessions: ${LinuxEnvironmentService.getActiveSessions().size}")
                     appendLine("Pixel AVF Terminal: ${if (pixelAvf.isTerminalAppInstalled) "Installed & Ready" else pixelAvf.description}")
                     appendLine("Shizuku ADB Service: ${shizuku.statusMessage}")
                     appendLine("Root Access: ${if (root.isSuBinaryFound) "Detected (${root.rootManager ?: "su"})" else "None"}")
@@ -889,18 +1205,104 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
                 makeToolSuccessResponse(id, "EAPOL handshake message $msgNum ingested for BSSID $bssid.")
             }
 
+            "wscan_session_start" -> {
+                val toolId = args.optString("toolId", "").trim()
+                val sessionName = args.optString("sessionName", toolId.ifBlank { "remote-session" }).trim()
+                val argsArr = args.optJSONArray("arguments")
+                val argList = mutableListOf<String>()
+                if (argsArr != null) {
+                    for (i in 0 until argsArr.length()) {
+                        argList.add(argsArr.optString(i))
+                    }
+                }
+                if (toolId.isBlank()) {
+                    return makeRpcError(id, -32602, "toolId cannot be blank")
+                }
+                val verifiedToken = AppPreferences.getOrCreateMcpAuthToken(context)
+                val session = LinuxEnvironmentService.startToolSession(
+                    context = context,
+                    toolId = toolId,
+                    arguments = argList,
+                    sessionName = sessionName,
+                    authToken = verifiedToken
+                )
+                if (!session.isRunning) {
+                    val errCode = if (session.executionChannel == "SANDBOX_VALIDATOR") -32003 else -32000
+                    makeRpcError(
+                        id,
+                        errCode,
+                        "Failed to start guest session for '$toolId' (channel=${session.executionChannel})."
+                    )
+                } else {
+                    makeToolSuccessResponse(
+                        id,
+                        "Started session ${session.sessionId} (${session.sessionName}) tool=${session.toolId} pid=${session.pid} channel=${session.executionChannel}"
+                    )
+                }
+            }
+
+            "wscan_session_list" -> {
+                val sessions = LinuxEnvironmentService.getActiveSessions()
+                val now = System.currentTimeMillis()
+                val text = if (sessions.isEmpty()) {
+                    "No active remote guest tool sessions."
+                } else {
+                    buildString {
+                        appendLine("Active remote guest sessions (${sessions.size}):")
+                        sessions.forEach { s ->
+                            val uptimeSec = ((now - s.startTimeMs).coerceAtLeast(0L)) / 1000L
+                            appendLine("- [${s.sessionId}] ${s.sessionName} | tool=${s.toolId} | pid=${s.pid ?: "unknown"} | channel=${s.executionChannel} | uptime=${uptimeSec}s")
+                        }
+                    }
+                }
+                makeToolSuccessResponse(id, text)
+            }
+
+            "wscan_session_stop" -> {
+                val sessionId = args.optString("sessionId", "").trim()
+                if (sessionId.isBlank()) {
+                    return makeRpcError(id, -32602, "sessionId cannot be blank")
+                }
+                val verifiedToken = AppPreferences.getOrCreateMcpAuthToken(context)
+                val stopped = LinuxEnvironmentService.stopToolSession(context, sessionId, verifiedToken)
+                if (stopped) {
+                    makeToolSuccessResponse(id, "Stopped remote session $sessionId.")
+                } else {
+                    makeRpcError(id, -32004, "Session '$sessionId' not found or failed to stop cleanly.")
+                }
+            }
+
+            "wscan_wifi_diagnostics" -> {
+                val report = WifiDiagnostics.collect(context)
+                makeToolSuccessResponse(id, report.toJson().toString(2))
+            }
+
             else -> makeRpcError(id, -32601, "Unknown tool: $toolName")
         }
         val latencyMs = System.currentTimeMillis() - startMs
         val isSuccess = !result.contains("\"error\":")
         recordActivity(
-            clientName = "CLI Agent",
+            clientName = clientAddress ?: "CLI Agent",
             toolName = toolName,
             latencyMs = latencyMs,
             status = if (isSuccess) "ok" else "error",
-            summary = "Args: ${args.toString().take(60)}"
+            summary = "Args: ${redactSensitiveArgs(args).take(60)}"
         )
         return result
+    }
+
+    private fun redactSensitiveArgs(args: JSONObject): String {
+        val redacted = JSONObject()
+        val keys = args.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (k.equals("token", ignoreCase = true) || k.equals("authToken", ignoreCase = true)) {
+                redacted.put(k, "[REDACTED]")
+            } else {
+                redacted.put(k, args.opt(k))
+            }
+        }
+        return redacted.toString()
     }
 
     private fun makeToolSuccessResponse(id: Any?, contentText: String): String {
@@ -941,16 +1343,14 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
         out.write("HTTP/1.1 $statusCode $statusText\r\n")
         out.write("Content-Type: $contentType; charset=utf-8\r\n")
         out.write("Content-Length: ${bytes.size}\r\n")
-        val originAllowed = !requestOrigin.isNullOrBlank() && (
-            isRemoteModeActive ||
-            requestOrigin.startsWith("http://localhost") ||
-            requestOrigin.startsWith("http://127.0.0.1") ||
-            requestOrigin.startsWith("https://localhost")
-        )
+        val safeOrigin = requestOrigin?.trim()
+        val originAllowed = !safeOrigin.isNullOrBlank() &&
+            !safeOrigin.contains('\r') &&
+            !safeOrigin.contains('\n') &&
+            LOOPBACK_ORIGIN_REGEX.matches(safeOrigin)
         if (originAllowed) {
-            out.write("Access-Control-Allow-Origin: $requestOrigin\r\n")
-        } else {
-            out.write("Access-Control-Allow-Origin: http://127.0.0.1\r\n")
+            out.write("Access-Control-Allow-Origin: $safeOrigin\r\n")
+            out.write("Vary: Origin\r\n")
         }
         out.write("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
         out.write("Access-Control-Allow-Headers: Content-Type, Authorization, X-MCP-Token\r\n")
@@ -962,6 +1362,27 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
 
     companion object {
         private const val TAG = "AgentMcpServer"
+        private const val MAX_HEADER_LINE_BYTES = 8_192
+        private const val MAX_TOTAL_HEADER_BYTES = 16_384
+        private const val MAX_HEADER_COUNT = 64
+        const val MAX_BODY_BYTES = 1_048_576
+        private val LOOPBACK_ORIGIN_REGEX = Regex("""^https?://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?$""")
+        private val READ_ONLY_TOOLS = setOf(
+            "wscan_system_status",
+            "wscan_get_threats",
+            "wscan_analyze_threats",
+            "avf_detect_tools",
+            "avf_usb_sdr_config",
+            "avf_hardware_telemetry",
+            "wscan_session_list",
+            "wscan_wifi_diagnostics"
+        )
+        private val GUARDED_MUTATION_TOOLS = setOf(
+            "wscan_session_start",
+            "wscan_session_stop",
+            "wscan_ingest_deauth",
+            "wscan_ingest_eapol"
+        )
 
         /**
          * Resolves the primary local IPv4 address of the device on Wi-Fi or LAN.
@@ -990,12 +1411,12 @@ class AgentMcpServer(private val context: Context, val port: Int = 8080) {
         }
 
         /**
-         * Returns the Tailscale endpoint URL if active, or null.
+         * Returns the Tailscale endpoint URL (IPv4 or bracketed IPv6) if active, or null.
          */
         fun getTailscaleEndpointUrl(context: Context, port: Int = 8080): String? {
             val ts = TailscaleDetector.detect(context)
-            val ip = ts.tailscaleIpv4 ?: return null
-            return "http://$ip:$port/mcp"
+            val ip = TailscaleDetector.getPreferredTailscaleIp(ts) ?: return null
+            return "http://${TailscaleDetector.formatHostForUrl(ip)}:$port/mcp"
         }
 
         /**

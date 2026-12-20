@@ -105,4 +105,33 @@ class AppPreferencesTest {
         val retrieved = AppPreferences.getSecureSecret(mockContext, "non_existent_key", fallback)
         assertEquals(fallback, retrieved)
     }
+
+    @Test
+    fun `getSecureSecret preserves legacy 32-char hex tokens without Base64 corruption`() {
+        val hexToken = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        memoryStorage[AppPreferences.KEY_MCP_AUTH_TOKEN] = hexToken
+
+        val retrieved = AppPreferences.getSecureSecret(mockContext, AppPreferences.KEY_MCP_AUTH_TOKEN)
+        assertEquals("Legacy hex token must not be Base64-corrupted", hexToken, retrieved)
+
+        val migrated = memoryStorage[AppPreferences.KEY_MCP_AUTH_TOKEN] as? String
+        assertNotNull(migrated)
+        assertTrue("Migrated token must be encrypted with enc:v1:", migrated!!.startsWith("enc:v1:"))
+    }
+
+    @Test
+    fun `getSecureSecret fails closed to fallback on tampered enc v1 ciphertext`() {
+        memoryStorage["tampered_key"] = "enc:v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBBBB"
+        val retrieved = AppPreferences.getSecureSecret(mockContext, "tampered_key", "safe_fallback")
+        assertEquals("Corrupted ciphertext must fail closed to fallback", "safe_fallback", retrieved)
+    }
+
+    @Test
+    fun `constantTimeEquals validates matching and mismatched tokens safely`() {
+        assertTrue(AppPreferences.constantTimeEquals("secret123", "secret123"))
+        assertFalse(AppPreferences.constantTimeEquals("secret123", "secret124"))
+        assertFalse(AppPreferences.constantTimeEquals("secret123", "secret12"))
+        assertFalse(AppPreferences.constantTimeEquals(null, "secret123"))
+        assertFalse(AppPreferences.constantTimeEquals("", ""))
+    }
 }

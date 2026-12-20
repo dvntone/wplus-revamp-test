@@ -64,6 +64,76 @@ object PixelAvfDebianGuest {
         val executionChannel: String
     )
 
+    private val verifiedDebianEndpoints = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val safeHostRegex = Regex("^[a-zA-Z0-9._:-]+$")
+
+    /**
+     * Generates a self-contained Debian guest command that stores the auth token (chmod 600)
+     * and launches the authenticated Python 3 AVF guest bridge on 127.0.0.1:8766.
+     */
+    fun getGuestDaemonSetupCommand(authToken: String, port: Int = DEFAULT_AGENT_PORT): String {
+        val safeToken = shellSingleQuote(authToken)
+        return """mkdir -p ~/.config/wscanplus && umask 077 && printf '%s\n' $safeToken > ~/.config/wscanplus/token && chmod 600 ~/.config/wscanplus/token && python3 -c '
+import hmac, os, socketserver, subprocess, sys
+from pathlib import Path
+TOKEN = (Path.home() / ".config/wscanplus/token").read_text().strip()
+if not TOKEN: sys.exit("ERROR: empty token file")
+(Path.home() / ".config/wscanplus/daemon.pid").write_text(f"{os.getpid()}\n")
+class H(socketserver.StreamRequestHandler):
+    timeout = 20
+    def handle(self):
+        a = self.rfile.readline(16384).decode("utf-8","replace").strip()
+        if not a.startswith("AUTH ") or not hmac.compare_digest(a[5:].strip(), TOKEN):
+            self.wfile.write(b"AUTH_FAILED\n"); self.wfile.flush(); return
+        self.wfile.write(b"AUTH_OK\n"); self.wfile.flush()
+        c = self.rfile.readline(16384).decode("utf-8","replace").rstrip("\r\n")
+        if c == "PING":
+            self.wfile.write(b"PONG\n"); self.wfile.flush(); return
+        if not c.startswith("EXEC ") or "\n" in c[5:] or "\r" in c[5:]:
+            self.wfile.write(b"ERROR invalid frame\nEXIT_CODE:2\n"); self.wfile.flush(); return
+        p = subprocess.run(["/bin/sh","-c",c[5:].strip()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, text=True, errors="replace")
+        for line in p.stdout.splitlines():
+            self.wfile.write(((" " + line if line.startswith("EXIT_CODE:") else line) + "\n").encode())
+        self.wfile.write(f"EXIT_CODE:{p.returncode}\n".encode()); self.wfile.flush()
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True; daemon_threads = True
+print("wscan+ AVF guest daemon listening on 127.0.0.1:$port", flush=True)
+S(("127.0.0.1", $port), H).serve_forever()
+'"""
+    }
+
+    /**
+     * Performs a lightweight authenticated liveness check (`AUTH <token>` -> `AUTH_OK` -> `PING` -> `PONG`)
+     * without spawning a shell inside the guest VM.
+     */
+    suspend fun pingGuestDaemon(
+        context: Context,
+        host: String = DEFAULT_GUEST_HOST,
+        port: Int = DEFAULT_AGENT_PORT,
+        timeoutMs: Int = 2000
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!safeHostRegex.matches(host)) return@withContext false
+        try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                socket.soTimeout = timeoutMs
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
+                val authToken = AppPreferences.getOrCreateMcpAuthToken(context)
+                writer.write("AUTH $authToken\n")
+                writer.flush()
+                val authResp = reader.readLine() ?: return@withContext false
+                if (!authResp.startsWith("AUTH_OK")) return@withContext false
+                writer.write("PING\n")
+                writer.flush()
+                val pong = reader.readLine() ?: return@withContext false
+                pong.trim() == "PONG"
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Probes the AVF guest state without substituting host Android execution.
      */
@@ -92,18 +162,18 @@ object PixelAvfDebianGuest {
         val agentPortReachable = if (port != DEFAULT_AGENT_PORT) testGuestSocket(host, DEFAULT_AGENT_PORT, timeoutMs = 1000) else requestedPortReachable
         val isReachable = requestedPortReachable || agentPortReachable
         val activePort = if (agentPortReachable) DEFAULT_AGENT_PORT else port
-        val isRunning = isReachable || avfInfo.isTerminalAppInstalled
 
         if (!isReachable) {
+            verifiedDebianEndpoints.remove("$host:$activePort")
             return@withContext AvfGuestState(
                 isInstalled = true,
                 isAuthorized = isAuthorized,
-                isRunning = isRunning,
+                isRunning = false,
                 isReachable = false,
                 isExecutionVerified = false,
                 guestHost = host,
                 guestPort = port,
-                statusMessage = "Pixel AVF Debian guest is unreachable at $host:$port. Ensure Linux terminal is launched in Settings → Developer options."
+                statusMessage = "Pixel AVF Debian guest is unreachable at $host:$port / $DEFAULT_AGENT_PORT. Launch Linux Terminal, start the guest daemon, and forward port $DEFAULT_AGENT_PORT."
             )
         }
 
@@ -114,6 +184,12 @@ object PixelAvfDebianGuest {
                 (identityResult.stdout.contains("ID=debian") ||
                         identityResult.stdout.contains("Debian") ||
                         identityResult.stdout.contains("microdroid"))
+
+        if (isDebian) {
+            verifiedDebianEndpoints["$host:$activePort"] = true
+        } else {
+            verifiedDebianEndpoints.remove("$host:$activePort")
+        }
 
         val prettyName = parseOsReleaseField(identityResult.stdout, "PRETTY_NAME")
             ?: if (isDebian) "Debian GNU/Linux (AVF Guest)" else null
@@ -130,7 +206,7 @@ object PixelAvfDebianGuest {
         val msg = if (isDebian) {
             "Verified Debian Guest: $prettyName (Kernel: ${kernel ?: "Unknown"}, ${tools.size} tools detected via ${identityResult.executionChannel})"
         } else if (identityResult.executionChannel == "SSH_PROTOCOL_CLIENT_REQUIRED") {
-            "OpenSSH service detected and reachable on $host:$port. VM is running. Launch the wscan+ AVF guest daemon on port $DEFAULT_AGENT_PORT or authorize Termux SSH for command execution."
+            "OpenSSH service detected and reachable on $host:$port. Launch the wscan+ AVF guest daemon on port $DEFAULT_AGENT_PORT or authorize Termux SSH for command execution."
         } else {
             "Reachable on $host:$activePort, but guest OS failed Debian identity verification: ${identityResult.stderr ?: "Unknown"}"
         }
@@ -138,7 +214,7 @@ object PixelAvfDebianGuest {
         AvfGuestState(
             isInstalled = true,
             isAuthorized = isAuthorized,
-            isRunning = true,
+            isRunning = isReachable,
             isReachable = true,
             isExecutionVerified = isDebian,
             guestHost = host,
@@ -163,58 +239,77 @@ object PixelAvfDebianGuest {
         port: Int = DEFAULT_SSH_PORT,
         timeoutSeconds: Long = 15
     ): GuestExecutionResult = withContext(Dispatchers.IO) {
-        // Resolve effective port: if port is 2222, but 8766 is open, use 8766 for direct agent execution
-        var targetPort = port
-        var isAgentPort = (targetPort == DEFAULT_AGENT_PORT)
-
-        if (targetPort == DEFAULT_SSH_PORT && testGuestSocket(host, DEFAULT_AGENT_PORT, timeoutMs = 800)) {
-            targetPort = DEFAULT_AGENT_PORT
-            isAgentPort = true
+        if (!safeHostRegex.matches(host)) {
+            return@withContext GuestExecutionResult(
+                success = false,
+                exitCode = 400,
+                stdout = "",
+                stderr = "Invalid guest host format: $host",
+                verifiedDebianEnvironment = false,
+                executionChannel = "VALIDATION"
+            )
+        }
+        if (command.isBlank() || command.contains("\n") || command.contains("\r") || command.contains("\u0000")) {
+            return@withContext GuestExecutionResult(
+                success = false,
+                exitCode = 400,
+                stdout = "",
+                stderr = "Guest command must be a non-empty single-line frame without control characters.",
+                verifiedDebianEnvironment = false,
+                executionChannel = "VALIDATION"
+            )
         }
 
-        val socketReachable = testGuestSocket(host, targetPort, timeoutMs = 1200)
+        // Resolve effective port: if port is 2222, but 8766 is open, use 8766 for direct agent execution
+        var targetPort = port
+        if (targetPort == DEFAULT_SSH_PORT && testGuestSocket(host, DEFAULT_AGENT_PORT, timeoutMs = 800)) {
+            targetPort = DEFAULT_AGENT_PORT
+        }
+        val isSshPort = (targetPort == DEFAULT_SSH_PORT || targetPort == 22)
 
-        // 1. Direct authenticated socket to guest VM
-        if (socketReachable) {
+        // 1. Direct authenticated socket to guest VM (single connection, no redundant probe connect)
+        run {
             try {
                 Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, targetPort), 2000)
+                    socket.connect(InetSocketAddress(host, targetPort), 1500)
                     socket.soTimeout = (timeoutSeconds * 1000).toInt()
 
                     val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
                     val writer = OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8)
 
-                    // If target port is OpenSSH (starts with SSH-)
-                    if (!isAgentPort) {
+                    // Only sniff OpenSSH server-first banner on standard SSH ports
+                    if (isSshPort) {
                         socket.soTimeout = 1500
                         val banner = try { reader.readLine() ?: "" } catch (_: Exception) { "" }
                         socket.soTimeout = (timeoutSeconds * 1000).toInt()
 
                         if (banner.startsWith("SSH-")) {
                             Log.d(TAG, "OpenSSH service banner detected on $targetPort: $banner")
-                            // Check if Termux SSH client is available
                             val termuxStatus = TermuxBridge.getTermuxStatus(context)
                             if (termuxStatus.isInstalled && termuxStatus.isPermissionGranted) {
-                                val escapedCmd = command.replace("\"", "\\\"")
-                                val sshCmd = "ssh -p $targetPort -o StrictHostKeyChecking=no -o BatchMode=yes $host \"$escapedCmd\""
+                                // Strictly single-quote both host and remote command to prevent local Termux shell expansion
+                                val safeHost = shellSingleQuote(host)
+                                val safeCmd = shellSingleQuote(command)
+                                val sshCmd = "ssh -p $targetPort -o StrictHostKeyChecking=no -o BatchMode=yes $safeHost $safeCmd"
                                 val termuxRes = TermuxBridge.executeCommand(context, sshCmd, timeoutSeconds = timeoutSeconds)
+                                val isVerified = verifiedDebianEndpoints["$host:$targetPort"] == true ||
+                                        termuxRes.stdout.contains("ID=debian") ||
+                                        termuxRes.stdout.contains("Debian") ||
+                                        termuxRes.stdout.contains("microdroid")
                                 return@withContext GuestExecutionResult(
                                     success = termuxRes.success,
                                     exitCode = termuxRes.exitCode,
                                     stdout = termuxRes.stdout,
                                     stderr = termuxRes.stderr,
-                                    verifiedDebianEnvironment = termuxRes.stdout.contains("Debian") ||
-                                            termuxRes.stdout.contains("microdroid") ||
-                                            termuxRes.success,
+                                    verifiedDebianEnvironment = termuxRes.success && isVerified,
                                     executionChannel = "TERMUX_SSH_TO_AVF"
                                 )
                             } else {
-                                // Do NOT send plaintext EXEC to OpenSSH (which causes protocol mismatch)!
                                 return@withContext GuestExecutionResult(
                                     success = false,
                                     exitCode = -1,
                                     stdout = "",
-                                    stderr = "OpenSSH daemon detected on $host:$targetPort ($banner). Direct plaintext socket commands cannot negotiate the SSH-2.0 protocol. Launch the wscan+ AVF guest daemon on port $DEFAULT_AGENT_PORT or authorize Termux SSH.",
+                                    stderr = "OpenSSH daemon detected on $host:$targetPort ($banner). Direct plaintext socket commands cannot negotiate SSH-2.0. Launch the wscan+ AVF guest daemon on port $DEFAULT_AGENT_PORT or authorize Termux SSH.",
                                     verifiedDebianEnvironment = false,
                                     executionChannel = "SSH_PROTOCOL_CLIENT_REQUIRED"
                                 )
@@ -227,17 +322,28 @@ object PixelAvfDebianGuest {
                     writer.write("AUTH $authToken\n")
                     writer.flush()
 
-                    // Optional handshake check from agent
+                    // Strict AUTH_OK handshake requirement
                     socket.soTimeout = 2000
                     val handshakeLine = try { reader.readLine() } catch (_: Exception) { null }
                     socket.soTimeout = (timeoutSeconds * 1000).toInt()
 
-                    if (handshakeLine != null && handshakeLine.startsWith("AUTH_FAILED")) {
+                    if (handshakeLine == null) {
+                        return@withContext GuestExecutionResult(
+                            success = false,
+                            exitCode = -1,
+                            stdout = "",
+                            stderr = "AVF Guest Daemon on $host:$targetPort closed connection during authentication handshake.",
+                            verifiedDebianEnvironment = false,
+                            executionChannel = "AVF_GUEST_AGENT"
+                        )
+                    }
+
+                    if (handshakeLine.startsWith("AUTH_FAILED") || !handshakeLine.startsWith("AUTH_OK")) {
                         return@withContext GuestExecutionResult(
                             success = false,
                             exitCode = 401,
                             stdout = "",
-                            stderr = "AVF Guest Daemon rejected authentication token: $handshakeLine",
+                            stderr = "AVF Guest Daemon rejected authentication handshake: $handshakeLine",
                             verifiedDebianEnvironment = false,
                             executionChannel = "AVF_GUEST_AGENT"
                         )
@@ -249,22 +355,44 @@ object PixelAvfDebianGuest {
 
                     val output = StringBuilder()
                     var line: String?
-                    var exitCode = 0
+                    var exitCode = -1
+                    var sawExitCode = false
                     while (reader.readLine().also { line = it } != null) {
                         val current = line!!
                         if (current.startsWith("EXIT_CODE:")) {
-                            exitCode = current.substringAfter("EXIT_CODE:").trim().toIntOrNull() ?: 0
+                            exitCode = current.substringAfter("EXIT_CODE:").trim().toIntOrNull() ?: -1
+                            sawExitCode = true
                             break
                         }
                         output.appendLine(current)
                     }
 
+                    if (!sawExitCode) {
+                        return@withContext GuestExecutionResult(
+                            success = false,
+                            exitCode = -1,
+                            stdout = output.toString().trim(),
+                            stderr = "AVF Guest Daemon closed connection without sending EXIT_CODE trailer.",
+                            verifiedDebianEnvironment = false,
+                            executionChannel = "AVF_GUEST_AGENT"
+                        )
+                    }
+
+                    val outStr = output.toString().trim()
+                    val isDebianOutput = outStr.contains("ID=debian") ||
+                            outStr.contains("Debian") ||
+                            outStr.contains("microdroid")
+                    if (exitCode == 0 && isDebianOutput) {
+                        verifiedDebianEndpoints["$host:$targetPort"] = true
+                    }
+                    val verified = verifiedDebianEndpoints["$host:$targetPort"] == true || isDebianOutput
+
                     return@withContext GuestExecutionResult(
                         success = exitCode == 0,
                         exitCode = exitCode,
-                        stdout = output.toString().trim(),
-                        stderr = null,
-                        verifiedDebianEnvironment = true,
+                        stdout = outStr,
+                        stderr = if (exitCode == 0) null else outStr.ifBlank { "Command exited with code $exitCode" },
+                        verifiedDebianEnvironment = exitCode == 0 && verified,
                         executionChannel = "AVF_GUEST_AGENT"
                     )
                 }
@@ -283,18 +411,20 @@ object PixelAvfDebianGuest {
 
         if (validHelper != null) {
             val res = execProcess(arrayOf(validHelper, "--", "sh", "-c", command), timeoutSeconds)
+            val outStr = res.output ?: ""
+            val isVerified = outStr.contains("ID=debian") || outStr.contains("Debian") || outStr.contains("microdroid")
             return@withContext GuestExecutionResult(
                 success = res.success,
                 exitCode = res.exitCode,
-                stdout = res.output ?: "",
+                stdout = outStr,
                 stderr = res.error,
-                verifiedDebianEnvironment = true,
+                verifiedDebianEnvironment = res.success && isVerified,
                 executionChannel = "AVF_SYSTEM_HELPER"
             )
         }
 
-        // Host shell fallback is explicitly FORBIDDEN per prompt instructions:
-        // "Never substitute Android shell output for Debian execution."
+        // Host shell fallback is explicitly FORBIDDEN:
+        // Never substitute Android shell output for Debian execution.
         GuestExecutionResult(
             success = false,
             exitCode = -1,
@@ -304,6 +434,8 @@ object PixelAvfDebianGuest {
             executionChannel = "NONE"
         )
     }
+
+    private fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     /**
      * Discover security tools actually installed inside the Debian guest.

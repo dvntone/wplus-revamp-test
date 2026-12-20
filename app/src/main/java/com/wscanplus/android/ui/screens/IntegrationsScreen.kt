@@ -29,6 +29,7 @@ import com.wscanplus.android.core.LinuxEnvironmentService
 import com.wscanplus.android.core.PixelAvfDebianGuest
 import com.wscanplus.android.core.TailscaleDetector
 import com.wscanplus.android.core.TermuxBridge
+import com.wscanplus.android.service.McpBridgeService
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
@@ -56,6 +57,9 @@ fun IntegrationsScreen() {
     var avfGuestState by remember { mutableStateOf(PixelAvfDebianGuest.AvfGuestState()) }
     var tailscaleStatus by remember { mutableStateOf(TailscaleDetector.detect(context)) }
     var allowRemoteMcp by remember { mutableStateOf(AppPreferences.isMcpAllowRemoteEnabled(context)) }
+    var mcpPermissionMode by remember { mutableStateOf(AppPreferences.getMcpPermissionMode(context)) }
+    var mcpAuthToken by remember { mutableStateOf(AppPreferences.getOrCreateMcpAuthToken(context)) }
+    var activeSessions by remember { mutableStateOf(LinuxEnvironmentService.getActiveSessions()) }
 
     // AVF Debian Probed Binaries State
     val probedBinaries by LinuxEnvironmentService.installedBinaries.collectAsState()
@@ -81,6 +85,9 @@ fun IntegrationsScreen() {
         localIp = AgentMcpServer.getLocalIpAddress()
         tailscaleStatus = TailscaleDetector.detect(context)
         allowRemoteMcp = AppPreferences.isMcpAllowRemoteEnabled(context)
+        mcpPermissionMode = AppPreferences.getMcpPermissionMode(context)
+        mcpAuthToken = AppPreferences.getOrCreateMcpAuthToken(context)
+        activeSessions = LinuxEnvironmentService.getActiveSessions()
         scope.launch {
             termuxStatus = TermuxBridge.getTermuxStatus(context)
         }
@@ -239,6 +246,31 @@ fun IntegrationsScreen() {
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val token = AppPreferences.getOrCreateMcpAuthToken(context)
+                                            val setupCmd = PixelAvfDebianGuest.getGuestDaemonSetupCommand(token)
+                                            clipboardManager.setText(AnnotatedString(setupCmd))
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    "Copied Debian guest daemon setup (port ${PixelAvfDebianGuest.DEFAULT_AGENT_PORT}). Paste in Terminal and enable Port Forwarding."
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("copy_guest_daemon_setup_btn")
+                                    ) {
+                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Copy Guest Daemon Setup (Port ${PixelAvfDebianGuest.DEFAULT_AGENT_PORT})")
+                                    }
                                 }
                             }
                         }
@@ -742,12 +774,20 @@ fun IntegrationsScreen() {
                                         onClick = {
                                             if (isMcpRunning) {
                                                 mcpServer.stop()
-                                                isMcpRunning = false
+                                                try {
+                                                    McpBridgeService.stop(context)
+                                                } catch (_: Exception) {}
+                                                isMcpRunning = mcpServer.isServerRunning()
                                                 scope.launch { snackbarHostState.showSnackbar("MCP Server stopped") }
                                             } else {
                                                 val started = mcpServer.start(allowRemote = allowRemoteMcp)
                                                 isMcpRunning = started
                                                 if (started) {
+                                                    try {
+                                                        McpBridgeService.start(context, allowRemoteMcp)
+                                                    } catch (_: Exception) {
+                                                        // Foreground service promotion is best-effort if restricted
+                                                    }
                                                     scope.launch { snackbarHostState.showSnackbar("MCP Server listening on port ${mcpServer.port}") }
                                                 } else {
                                                     val err = mcpServer.lastError ?: "Failed to bind port ${mcpServer.port}"
@@ -796,9 +836,9 @@ fun IntegrationsScreen() {
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     StateChip("Local MCP", isMcpRunning)
-                                    StateChip("Tailnet Connected", tailscaleStatus.isConnected && tailscaleStatus.tailscaleIpv4 != null)
+                                    StateChip("Tailnet Connected", tailscaleStatus.isConnected)
                                     StateChip("Remote Enabled", allowRemoteMcp)
-                                    StateChip("Remote Reachable", isMcpRunning && mcpServer.isRemoteModeActive)
+                                    StateChip("Remote Reachable", isMcpRunning && mcpServer.isRemoteModeActive && tailscaleStatus.isConnected)
                                     StateChip("Client Authenticated", mcpServer.lastAuthenticatedClient != null)
                                     StateChip("Debian Available", avfGuestState.isReachable)
                                     StateChip("Debian Verified", avfGuestState.isExecutionVerified)
@@ -816,7 +856,7 @@ fun IntegrationsScreen() {
                                         Text("Allow Tailscale Remote Connections", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
                                         Text(
                                             text = if (allowRemoteMcp) {
-                                                "Exposing to Tailnet clients (100.64.0.0/10). WAN and untrusted LAN are blocked."
+                                                "Exposing to Tailnet clients (100.64.0.0/10 & fd7a:115c:a1e0::/48). WAN and untrusted LAN are blocked."
                                             } else {
                                                 "Restricted to local loopback (127.0.0.1) only."
                                             },
@@ -830,28 +870,70 @@ fun IntegrationsScreen() {
                                             allowRemoteMcp = enable
                                             AppPreferences.main(context).edit().putBoolean(AppPreferences.KEY_MCP_ALLOW_REMOTE, enable).apply()
                                             if (isMcpRunning) {
-                                                mcpServer.start(allowRemote = enable)
+                                                val restarted = mcpServer.start(allowRemote = enable)
+                                                isMcpRunning = restarted
+                                                if (restarted) {
+                                                    try {
+                                                        McpBridgeService.start(context, enable)
+                                                    } catch (_: Exception) {}
+                                                }
                                             }
                                         },
                                         modifier = Modifier.testTag("mcp_remote_switch")
                                     )
                                 }
 
+                                // Remote Session Permission Mode Selector
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        "Remote Session Permission Mode",
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        AppPreferences.McpPermissionMode.entries.forEach { mode ->
+                                            FilterChip(
+                                                selected = mcpPermissionMode == mode,
+                                                onClick = {
+                                                    mcpPermissionMode = mode
+                                                    AppPreferences.setMcpPermissionMode(context, mode)
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("Remote session mode: ${mode.displayName}")
+                                                    }
+                                                },
+                                                label = { Text(mode.displayName, fontSize = 12.sp) },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("mcp_mode_${mode.id}")
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = mcpPermissionMode.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
                                 // Active Endpoints Display
+                                val preferredTailnetIp = TailscaleDetector.getPreferredTailscaleIp(tailscaleStatus)
+                                val formattedTailnetHost = preferredTailnetIp?.let { TailscaleDetector.formatHostForUrl(it) }
+
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = MaterialTheme.colorScheme.surface,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        val tailscaleIp = tailscaleStatus.tailscaleIpv4
-                                        val effectiveEndpoint = AgentMcpServer.getEffectiveEndpoint(context, mcpServer.port)
-
                                         Text("Connection Endpoints:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
 
-                                        if (allowRemoteMcp && tailscaleIp != null) {
-                                            Text("• Tailnet MCP URL: http://$tailscaleIp:${mcpServer.port}/mcp", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                                            Text("• Tailnet Terminal: http://$tailscaleIp:${mcpServer.port}/api/terminal", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                                        if (allowRemoteMcp && formattedTailnetHost != null) {
+                                            Text("• Tailnet MCP URL: http://$formattedTailnetHost:${mcpServer.port}/mcp", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                            Text("• Tailnet Sessions: http://$formattedTailnetHost:${mcpServer.port}/api/sessions", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                                            Text("• Tailnet Terminal: http://$formattedTailnetHost:${mcpServer.port}/api/terminal", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                                         }
 
                                         Text("• Localhost MCP: http://127.0.0.1:${mcpServer.port}/mcp", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
@@ -864,18 +946,15 @@ fun IntegrationsScreen() {
                                     }
                                 }
 
-                                // Copy Config Buttons
+                                // Copy Config & Token Rotation Buttons
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    val token = AppPreferences.getOrCreateMcpAuthToken(context)
-                                    val tailscaleIp = tailscaleStatus.tailscaleIpv4
-
                                     OutlinedButton(
                                         onClick = {
-                                            val endpoint = if (allowRemoteMcp && tailscaleIp != null) {
-                                                "http://$tailscaleIp:${mcpServer.port}/mcp"
+                                            val endpoint = if (allowRemoteMcp && formattedTailnetHost != null) {
+                                                "http://$formattedTailnetHost:${mcpServer.port}/mcp"
                                             } else {
                                                 "http://127.0.0.1:${mcpServer.port}/mcp"
                                             }
@@ -885,7 +964,7 @@ fun IntegrationsScreen() {
     "wscanplus-avf": {
       "url": "$endpoint",
       "headers": {
-        "Authorization": "Bearer $token"
+        "Authorization": "Bearer $mcpAuthToken"
       }
     }
   }
@@ -894,26 +973,47 @@ fun IntegrationsScreen() {
                                             clipboardManager.setText(AnnotatedString(configJson))
                                             scope.launch { snackbarHostState.showSnackbar("Copied MCP config ($endpoint)") }
                                         },
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("copy_mcp_config_button")
                                     ) {
                                         Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text(if (allowRemoteMcp && tailscaleIp != null) "Copy Tailnet MCP" else "Copy MCP Config")
+                                        Text(if (allowRemoteMcp && formattedTailnetHost != null) "Copy Tailnet MCP" else "Copy MCP Config")
                                     }
 
                                     OutlinedButton(
                                         onClick = {
-                                            val hostStr = if (allowRemoteMcp && tailscaleIp != null) tailscaleIp else "127.0.0.1"
-                                            val curlCmd = "curl -X POST http://$hostStr:${mcpServer.port}/api/terminal -H \"Authorization: Bearer $token\" -H \"Content-Type: application/json\" -d '{\"command\": \"uname -a\"}'"
+                                            val hostStr = if (allowRemoteMcp && formattedTailnetHost != null) formattedTailnetHost else "127.0.0.1"
+                                            val curlCmd = "curl -X GET http://$hostStr:${mcpServer.port}/api/sessions -H \"Authorization: Bearer $mcpAuthToken\""
                                             clipboardManager.setText(AnnotatedString(curlCmd))
                                             scope.launch { snackbarHostState.showSnackbar("Copied authenticated CLI command") }
                                         },
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("copy_cli_command_button")
                                     ) {
                                         Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
                                         Text("Copy CLI Command")
                                     }
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        mcpAuthToken = AppPreferences.rotateMcpAuthToken(context)
+                                        mcpServer.clearAuthenticatedClient()
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("MCP auth token rotated. Re-copy config and restart guest daemon with new token.")
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("rotate_mcp_token_button")
+                                ) {
+                                    Icon(Icons.Filled.VpnKey, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Rotate Auth Token (Revoke Remote Sessions)")
                                 }
 
                                 if (mcpServer.totalQueriesHandled > 0) {
@@ -922,6 +1022,94 @@ fun IntegrationsScreen() {
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )
+                                }
+                            }
+                        }
+
+                        // Active Remote Guest Sessions Card
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Active Remote Sessions (${activeSessions.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    TextButton(
+                                        onClick = { activeSessions = LinuxEnvironmentService.getActiveSessions() },
+                                        modifier = Modifier.testTag("refresh_remote_sessions_button")
+                                    ) {
+                                        Text("Refresh")
+                                    }
+                                }
+
+                                if (activeSessions.isEmpty()) {
+                                    Text(
+                                        text = "No background guest tool sessions running. Remote Tailscale MCP clients in Guarded or Full mode can start tracked sessions via wscan_session_start or POST /api/sessions/start.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    activeSessions.forEach { session ->
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "${session.sessionName} (${session.toolId})",
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        style = MaterialTheme.typography.bodyMedium
+                                                    )
+                                                    Text(
+                                                        text = "ID: ${session.sessionId} • PID: ${session.pid ?: "n/a"} • ${session.executionChannel}",
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        scope.launch {
+                                                            val stopped = LinuxEnvironmentService.stopToolSession(
+                                                                context = context,
+                                                                sessionId = session.sessionId,
+                                                                authToken = mcpAuthToken
+                                                            )
+                                                            activeSessions = LinuxEnvironmentService.getActiveSessions()
+                                                            snackbarHostState.showSnackbar(
+                                                                if (stopped) "Stopped session ${session.sessionId}"
+                                                                else "Could not stop session ${session.sessionId}"
+                                                            )
+                                                        }
+                                                    },
+                                                    modifier = Modifier.testTag("stop_session_${session.sessionId}")
+                                                ) {
+                                                    Text("Stop", color = MaterialTheme.colorScheme.error)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -940,20 +1128,24 @@ fun IntegrationsScreen() {
                                 Text("Exposed MCP Tools for AI Agents", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
 
                                 McpToolItem(
+                                    name = "wscan_session_start / list / stop",
+                                    desc = "Manage tracked allowlisted Debian guest sessions with verified PID lifecycle control (Guarded / Full)."
+                                )
+                                McpToolItem(
                                     name = "avf_run_command",
-                                    desc = "Direct execution of shell commands in the Pixel AVF Linux container or selected backend."
+                                    desc = "Direct shell execution in the Pixel AVF Debian guest (requires Full Shell permission mode)."
                                 )
                                 McpToolItem(
-                                    name = "wscan_get_threats",
-                                    desc = "Inspect live Wi-Fi threats (Evil Twin, Deauth Floods, PMKID Sniffing, KRACK)."
+                                    name = "wscan_wifi_diagnostics",
+                                    desc = "Inspect real Android Wi-Fi scan readiness, Location toggle, permissions, and API capability tier."
                                 )
                                 McpToolItem(
-                                    name = "wscan_analyze_threats",
-                                    desc = "Runs threat assessment heuristics and generates defense strategies."
+                                    name = "wscan_get_threats / wscan_analyze_threats",
+                                    desc = "Inspect captured Wi-Fi threats (Evil Twin, Deauth Floods, PMKID, KRACK) and run heuristic audits."
                                 )
                                 McpToolItem(
                                     name = "wscan_system_status",
-                                    desc = "Returns status of Pixel AVF, Shizuku privileges, Root access, and Wireless Debugging."
+                                    desc = "Returns Pixel AVF, Tailscale, Shizuku, Root, permission mode, and active session status."
                                 )
                             }
                         }

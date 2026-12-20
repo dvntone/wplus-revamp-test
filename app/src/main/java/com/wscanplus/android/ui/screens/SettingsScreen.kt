@@ -24,12 +24,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.unit.sp
 import com.wscanplus.android.core.AppPreferences
 import com.wscanplus.android.core.LinuxEnvironmentService
 import com.wscanplus.android.core.SystemStatusChecker
 import com.wscanplus.android.core.TerminalDetector
 import com.wscanplus.android.core.UpdateChecker
+import com.wscanplus.android.service.UpdateCheckScheduler
 import kotlinx.coroutines.launch
+import java.text.DateFormat
+import java.util.Date
 
 // ── Legacy compat aliases (used by other screens) ────────────────────────────
 private const val PREFS_NAME      = AppPreferences.PREFS_MAIN
@@ -102,8 +107,22 @@ fun SettingsScreen() {
     }
 
     // ── Update checker ─────────────────────────────────────────────────────
-    var updateResult by remember { mutableStateOf<UpdateChecker.UpdateResult?>(null) }
+    val installedVersion = remember { UpdateChecker.getInstalledVersionName(context) }
+    val observedUpdateResult by UpdateChecker.latestResult.collectAsState()
+    var updateResult by remember { mutableStateOf<UpdateChecker.UpdateResult?>(observedUpdateResult) }
     var updateChecking by remember { mutableStateOf(false) }
+    var selectedUpdateChannel by remember { mutableStateOf(AppPreferences.getUpdateChannel(context)) }
+    var selectedUpdateInterval by remember { mutableStateOf(AppPreferences.getUpdateCheckInterval(context)) }
+    var updateIntervalMenuExpanded by remember { mutableStateOf(false) }
+    var updateGitHubRepo by remember { mutableStateOf(AppPreferences.getUpdateGitHubRepo(context)) }
+    var lastUpdateCheckMs by remember { mutableLongStateOf(AppPreferences.getLastUpdateCheckMs(context)) }
+
+    LaunchedEffect(observedUpdateResult) {
+        if (observedUpdateResult != null) {
+            updateResult = observedUpdateResult
+            lastUpdateCheckMs = AppPreferences.getLastUpdateCheckMs(context)
+        }
+    }
 
     // ── Snackbar ───────────────────────────────────────────────────────────
     val snackbarHostState = remember { SnackbarHostState() }
@@ -143,6 +162,12 @@ fun SettingsScreen() {
             .putBoolean(AppPreferences.KEY_FEATURE_LINUX_ENV, ftLinuxEnv)
             .putBoolean(AppPreferences.KEY_FEATURE_AUTO_UPDATE, ftAutoUpdate)
             .apply()
+        AppPreferences.setUpdateChannel(context, selectedUpdateChannel)
+        AppPreferences.setUpdateCheckInterval(context, selectedUpdateInterval)
+        if (AppPreferences.isValidGitHubRepoSlug(updateGitHubRepo)) {
+            AppPreferences.setUpdateGitHubRepo(context, updateGitHubRepo)
+        }
+        UpdateCheckScheduler.syncSchedule(context)
         savedSnackbar = true
     }
 
@@ -486,20 +511,31 @@ fun SettingsScreen() {
 
             HorizontalDivider()
 
-            // ── About & Update ─────────────────────────────────────────────
-            SectionHeader("About & Updates")
+            // ── About & GitHub Updates ─────────────────────────────────────
+            SectionHeader("About & GitHub Updates")
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text("wscan+", style = MaterialTheme.typography.titleMedium)
-                    Text("Version: ${UpdateChecker.CURRENT_VERSION}",
+                    Text("Installed Version: $installedVersion",
+                        style = MaterialTheme.typography.bodySmall)
+                    Text("Release Channel: ${selectedUpdateChannel.displayName}",
                         style = MaterialTheme.typography.bodySmall)
                     Text("Platform: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
                         style = MaterialTheme.typography.bodySmall)
                     Text("Device: ${Build.MANUFACTURER} ${Build.MODEL}",
                         style = MaterialTheme.typography.bodySmall)
+                    if (lastUpdateCheckMs > 0L) {
+                        val formatted = remember(lastUpdateCheckMs) {
+                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                                .format(Date(lastUpdateCheckMs))
+                        }
+                        Text("Last checked: $formatted",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     Spacer(Modifier.height(4.dp))
                     Text(
                         "Wi-Fi IDS scanner with Evil Twin, Deauth Flood, PMKID and KRACK detection.",
@@ -508,64 +544,236 @@ fun SettingsScreen() {
                 }
             }
 
+            // GitHub Repository Selector
+            val repoSlugValid = AppPreferences.isValidGitHubRepoSlug(updateGitHubRepo)
+            OutlinedTextField(
+                value = updateGitHubRepo,
+                onValueChange = { updateGitHubRepo = it },
+                label = { Text("GitHub Repository (owner/repo)") },
+                placeholder = { Text(AppPreferences.DEFAULT_UPDATE_GITHUB_REPO) },
+                isError = !repoSlugValid,
+                supportingText = {
+                    Text(
+                        if (repoSlugValid) "Checks https://api.github.com/repos/${updateGitHubRepo.trim()}/releases"
+                        else "Must be a valid 'owner/repo' slug (e.g. ${AppPreferences.DEFAULT_UPDATE_GITHUB_REPO})"
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("update_github_repo_input"),
+                singleLine = true,
+            )
+
+            // Release Channel Selector (Stable / Beta / Canary / Dev)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "Release Channel",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AppPreferences.UpdateChannel.entries.forEach { channel ->
+                        FilterChip(
+                            selected = selectedUpdateChannel == channel,
+                            onClick = {
+                                selectedUpdateChannel = channel
+                                AppPreferences.setUpdateChannel(context, channel)
+                            },
+                            label = { Text(channel.displayName, fontSize = 13.sp) },
+                            modifier = Modifier.testTag("update_channel_${channel.id}")
+                        )
+                    }
+                }
+                Text(
+                    text = selectedUpdateChannel.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // Auto-Check Toggle & Periodic Check Timeframe
             FeatureToggleRow(
                 label = "Auto-check for updates",
-                description = "Check GitHub releases on app launch (requires internet).",
+                description = "Periodically check GitHub Releases in the background and on launch.",
                 checked = ftAutoUpdate,
-                onCheckedChange = { ftAutoUpdate = it },
+                onCheckedChange = { enabled ->
+                    ftAutoUpdate = enabled
+                    featurePrefs.edit().putBoolean(AppPreferences.KEY_FEATURE_AUTO_UPDATE, enabled).apply()
+                    UpdateCheckScheduler.syncSchedule(context)
+                },
             )
+
+            if (ftAutoUpdate) {
+                ExposedDropdownMenuBox(
+                    expanded = updateIntervalMenuExpanded,
+                    onExpandedChange = { updateIntervalMenuExpanded = !updateIntervalMenuExpanded },
+                ) {
+                    OutlinedTextField(
+                        value = selectedUpdateInterval.displayName,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Periodic Check Timeframe") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(updateIntervalMenuExpanded) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor()
+                            .testTag("update_interval_dropdown"),
+                    )
+                    ExposedDropdownMenu(
+                        expanded = updateIntervalMenuExpanded,
+                        onDismissRequest = { updateIntervalMenuExpanded = false },
+                    ) {
+                        AppPreferences.UpdateCheckInterval.entries.forEach { interval ->
+                            DropdownMenuItem(
+                                text = { Text(interval.displayName) },
+                                onClick = {
+                                    selectedUpdateInterval = interval
+                                    updateIntervalMenuExpanded = false
+                                    AppPreferences.setUpdateCheckInterval(context, interval)
+                                    UpdateCheckScheduler.syncSchedule(context)
+                                },
+                                modifier = Modifier.testTag("update_interval_${interval.hours}h")
+                            )
+                        }
+                    }
+                }
+            }
 
             val isOnline = SystemStatusChecker.hasInternetConnectivity(context)
             if (!isOnline) {
-                Text("📴 Device is offline — update check unavailable.",
+                Text("Device is offline — update check unavailable.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error)
             }
 
             Button(
                 onClick = {
-                    if (!isOnline) return@Button
+                    if (!isOnline || !repoSlugValid) return@Button
+                    AppPreferences.setUpdateChannel(context, selectedUpdateChannel)
+                    AppPreferences.setUpdateGitHubRepo(context, updateGitHubRepo)
                     updateChecking = true
                     scope.launch {
-                        updateResult = UpdateChecker.check(context)
+                        updateResult = UpdateChecker.check(
+                            context = context,
+                            channel = selectedUpdateChannel,
+                            repoSlug = updateGitHubRepo.trim()
+                        )
+                        lastUpdateCheckMs = AppPreferences.getLastUpdateCheckMs(context)
                         updateChecking = false
                     }
                 },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = isOnline && !updateChecking,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("check_for_updates_button"),
+                enabled = isOnline && repoSlugValid && !updateChecking,
             ) {
-                if (updateChecking)
+                if (updateChecking) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                else
-                    Text("Check for Updates")
+                    Spacer(Modifier.width(8.dp))
+                    Text("Checking GitHub Releases…")
+                } else {
+                    Icon(Icons.Filled.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Check for Updates (${selectedUpdateChannel.displayName})")
+                }
             }
 
             updateResult?.let { result ->
                 val (msg, color) = when (result.status) {
                     UpdateChecker.UpdateStatus.OFFLINE ->
                         "Offline — cannot check for updates." to MaterialTheme.colorScheme.error
+                    UpdateChecker.UpdateStatus.RATE_LIMITED ->
+                        (result.releaseNotes ?: "GitHub API rate limit reached.") to MaterialTheme.colorScheme.tertiary
                     UpdateChecker.UpdateStatus.ERROR ->
                         "Error: ${result.releaseNotes}" to MaterialTheme.colorScheme.error
+                    UpdateChecker.UpdateStatus.NO_RELEASES ->
+                        (result.releaseNotes ?: "No releases published yet for ${result.repository}.") to
+                            MaterialTheme.colorScheme.onSurfaceVariant
                     UpdateChecker.UpdateStatus.UP_TO_DATE ->
-                        "✅ You are on the latest version (${result.currentVersion})." to
+                        "Up to date — installed v${result.currentVersion}, latest on ${result.selectedChannel.displayName} is v${result.latestVersion}." to
                             MaterialTheme.colorScheme.primary
                     UpdateChecker.UpdateStatus.UPDATE_AVAILABLE_UNCONFIRMED ->
-                        "⚠ v${result.latestVersion} is available but not yet " +
-                        "build-confirmed by CI. Check back later." to
+                        "v${result.latestVersion} found on GitHub (${result.repository}) but not yet build-confirmed by CI." to
                             MaterialTheme.colorScheme.tertiary
-                    UpdateChecker.UpdateStatus.UPDATE_AVAILABLE ->
-                        "🚀 v${result.latestVersion} is available!" to
+                    UpdateChecker.UpdateStatus.UPDATE_AVAILABLE -> {
+                        val ch = (result.matchedChannel ?: result.selectedChannel).displayName
+                        "New $ch build available: v${result.latestVersion} (installed: v${result.currentVersion})" to
                             MaterialTheme.colorScheme.primary
+                    }
                 }
-                Text(msg, style = MaterialTheme.typography.bodySmall, color = color)
 
-                if (result.status == UpdateChecker.UpdateStatus.UPDATE_AVAILABLE &&
-                    result.releaseUrl != null) {
-                    TextButton(onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(result.releaseUrl))
-                        context.startActivity(intent)
-                    }) {
-                        Text("Open release page →")
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("update_result_card"),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = color, fontWeight = FontWeight.SemiBold)
+
+                        if (!result.publishedAt.isNullOrBlank()) {
+                            Text(
+                                "Published: ${result.publishedAt}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!result.apkAssetName.isNullOrBlank()) {
+                            val sizeMb = result.apkAssetSizeBytes?.let {
+                                String.format(" (%.1f MB)", it / (1024.0 * 1024.0))
+                            } ?: ""
+                            Text(
+                                "APK Asset: ${result.apkAssetName}$sizeMb",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        if (result.status == UpdateChecker.UpdateStatus.UPDATE_AVAILABLE &&
+                            !result.releaseNotes.isNullOrBlank()
+                        ) {
+                            Text(
+                                result.releaseNotes.take(240),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val safeApkUrl = UpdateChecker.sanitizeGitHubUrl(result.apkDownloadUrl)
+                            if (result.status == UpdateChecker.UpdateStatus.UPDATE_AVAILABLE && safeApkUrl != null) {
+                                Button(
+                                    onClick = {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeApkUrl))
+                                        context.startActivity(intent)
+                                    },
+                                    modifier = Modifier.testTag("download_update_apk_button")
+                                ) {
+                                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Download APK")
+                                }
+                            }
+                            val safeReleaseUrl = UpdateChecker.sanitizeGitHubUrl(result.releaseUrl)
+                            if (safeReleaseUrl != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeReleaseUrl))
+                                        context.startActivity(intent)
+                                    },
+                                    modifier = Modifier.testTag("open_github_release_button")
+                                ) {
+                                    Text("GitHub Releases")
+                                }
+                            }
+                        }
                     }
                 }
             }

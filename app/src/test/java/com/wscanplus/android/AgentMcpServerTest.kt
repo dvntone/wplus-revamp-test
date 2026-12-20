@@ -15,27 +15,57 @@ class AgentMcpServerTest {
     private lateinit var mockPrefs: SharedPreferences
     private lateinit var mockEditor: SharedPreferences.Editor
     private lateinit var server: AgentMcpServer
+    private val prefsStore = mutableMapOf<String, Any>()
     private val testToken = "test_auth_token_1234567890abcdef"
 
     @Before
     fun setup() {
+        prefsStore.clear()
+        prefsStore[AppPreferences.KEY_MCP_AUTH_TOKEN] = testToken
+        prefsStore[AppPreferences.KEY_MCP_PERMISSION_MODE] = AppPreferences.McpPermissionMode.FULL.id
+
         mockEditor = Proxy.newProxyInstance(
             SharedPreferences.Editor::class.java.classLoader,
             arrayOf(SharedPreferences.Editor::class.java)
-        ) { _, method, _ ->
+        ) { _, method, args ->
             when (method.name) {
-                "putString" -> mockEditor
+                "putString" -> {
+                    val key = args?.getOrNull(0) as? String
+                    val value = args?.getOrNull(1) as? String
+                    if (key != null && value != null) prefsStore[key] = value
+                    mockEditor
+                }
+                "putBoolean" -> {
+                    val key = args?.getOrNull(0) as? String
+                    val value = args?.getOrNull(1) as? Boolean
+                    if (key != null && value != null) prefsStore[key] = value
+                    mockEditor
+                }
+                "remove" -> {
+                    val key = args?.getOrNull(0) as? String
+                    if (key != null) prefsStore.remove(key)
+                    mockEditor
+                }
                 "apply", "commit" -> true
-                else -> null
+                else -> mockEditor
             }
         } as SharedPreferences.Editor
 
         mockPrefs = Proxy.newProxyInstance(
             SharedPreferences::class.java.classLoader,
             arrayOf(SharedPreferences::class.java)
-        ) { _, method, _ ->
+        ) { _, method, args ->
             when (method.name) {
-                "getString" -> testToken
+                "getString" -> {
+                    val key = args?.getOrNull(0) as? String
+                    val def = args?.getOrNull(1) as? String
+                    (prefsStore[key] as? String) ?: def
+                }
+                "getBoolean" -> {
+                    val key = args?.getOrNull(0) as? String
+                    val def = (args?.getOrNull(1) as? Boolean) ?: false
+                    (prefsStore[key] as? Boolean) ?: def
+                }
                 "edit" -> mockEditor
                 else -> null
             }
@@ -264,35 +294,284 @@ class AgentMcpServerTest {
     }
 
     @Test
-    fun `read-only tools execute without requiring authentication token`() = runBlocking {
-        val req = JSONObject().apply {
+    fun `TailscaleDetector correctly identifies IPv6 ULA range and formats URL host`() {
+        val tsV6 = java.net.InetAddress.getByName("fd7a:115c:a1e0::1")
+        val otherV6 = java.net.InetAddress.getByName("2001:4860:4860::8888")
+
+        assertTrue("fd7a:115c:a1e0::1 must be recognized as Tailscale IPv6", TailscaleDetector.isTailscaleIpv6(tsV6))
+        assertFalse("Public IPv6 must not be recognized as Tailscale", TailscaleDetector.isTailscaleIpv6(otherV6))
+        assertTrue(TailscaleDetector.isAuthorizedClientAddress(tsV6, allowRemote = true))
+        assertFalse(TailscaleDetector.isAuthorizedClientAddress(tsV6, allowRemote = false))
+        assertFalse(TailscaleDetector.isAuthorizedClientAddress(otherV6, allowRemote = true))
+
+        assertEquals("100.64.0.1", TailscaleDetector.formatHostForUrl("100.64.0.1"))
+        assertEquals("[fd7a:115c:a1e0::1]", TailscaleDetector.formatHostForUrl("fd7a:115c:a1e0::1"))
+    }
+
+    @Test
+    fun `all MCP tools call operations require authentication including status and ingest tools`() = runBlocking {
+        val toolNames = listOf(
+            "wscan_system_status",
+            "wscan_get_threats",
+            "wscan_ingest_deauth",
+            "wscan_ingest_eapol"
+        )
+        for (toolName in toolNames) {
+            val req = JSONObject().apply {
+                put("jsonrpc", "2.0")
+                put("id", 10)
+                put("method", "tools/call")
+                put("params", JSONObject().apply {
+                    put("name", toolName)
+                    put("arguments", JSONObject())
+                })
+            }.toString()
+
+            val unauthResp = JSONObject(server.handleMcpRequest(req, isRequestAuthorized = false))
+            assertTrue("Unauthenticated $toolName must return error", unauthResp.has("error"))
+            assertEquals(-32001, unauthResp.getJSONObject("error").getInt("code"))
+        }
+
+        // Transport-authorized request succeeds for status tool
+        val statusReq = JSONObject().apply {
             put("jsonrpc", "2.0")
-            put("id", 10)
+            put("id", 11)
             put("method", "tools/call")
             put("params", JSONObject().apply {
                 put("name", "wscan_system_status")
                 put("arguments", JSONObject())
             })
         }.toString()
-
-        val respStr = server.handleMcpRequest(req, isRequestAuthorized = false)
-        val resp = JSONObject(respStr)
-        assertFalse("Read-only system status must not produce auth error", resp.has("error"))
-        assertTrue("Read-only system status must return result content", resp.has("result"))
+        val authResp = JSONObject(server.handleMcpRequest(statusReq, isRequestAuthorized = true))
+        assertFalse("Authorized wscan_system_status must succeed", authResp.has("error"))
+        assertTrue(authResp.has("result"))
     }
 
     @Test
     fun `server start accurately tracks local and remote listener configurations`() {
+        val freePort = java.net.ServerSocket(0).use { it.localPort }
+        val localServer = AgentMcpServer(mockContext, port = freePort)
         try {
-            val localStarted = server.start(allowRemote = false)
-            if (localStarted) {
-                assertFalse("Remote mode must be inactive in local-only start", server.isRemoteModeActive)
-                assertEquals("127.0.0.1", server.activeBoundAddress)
-            }
-            server.stop()
-            assertFalse(server.isServerRunning())
+            val localStarted = localServer.start(allowRemote = false)
+            assertTrue("Server must bind free ephemeral port", localStarted)
+            assertFalse("Remote mode must be inactive in local-only start", localServer.isRemoteModeActive)
+            assertEquals("127.0.0.1", localServer.activeBoundAddress)
+            localServer.stop()
+            assertFalse(localServer.isServerRunning())
         } finally {
-            server.stop()
+            localServer.stop()
+        }
+    }
+
+    @Test
+    fun `live HTTP socket enforces Bearer auth, rejects query-string token, caps oversized body, and blocks untrusted CORS`() {
+        val freePort = java.net.ServerSocket(0).use { it.localPort }
+        val liveServer = AgentMcpServer(mockContext, port = freePort)
+        try {
+            assertTrue("Server must start in remote mode on ephemeral port", liveServer.start(allowRemote = true))
+
+            // 1. /health returns 200 and does NOT reflect untrusted Origin even in remote mode
+            val healthResp = sendRawHttp(
+                freePort,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("GET /health must return 200", healthResp.startsWith("HTTP/1.1 200 OK"))
+            assertFalse("Untrusted Origin must NEVER be reflected in CORS header", healthResp.contains("evil.example"))
+            assertFalse("Access-Control-Allow-Origin must be omitted for untrusted origin", healthResp.contains("Access-Control-Allow-Origin"))
+
+            // 2. Loopback Origin is permitted for local browser tools
+            val loopbackCorsResp = sendRawHttp(
+                freePort,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nOrigin: http://127.0.0.1:3000\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("Loopback Origin should be reflected", loopbackCorsResp.contains("Access-Control-Allow-Origin: http://127.0.0.1:3000"))
+
+            // 3. Query-string ?token= must be ignored (returns 401)
+            val queryTokenResp = sendRawHttp(
+                freePort,
+                "GET /api/threats?token=$testToken HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("Query-string token must be rejected with 401", queryTokenResp.startsWith("HTTP/1.1 401"))
+
+            // 4. Oversized Content-Length returns 413 Payload Too Large
+            val oversizedResp = sendRawHttp(
+                freePort,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nAuthorization: Bearer $testToken\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("Oversized payload must be rejected with 413", oversizedResp.startsWith("HTTP/1.1 413"))
+
+            // 5. Authenticated /mcp tools/call succeeds with Bearer header; unauthenticated returns -32001
+            val mcpBody = """{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"wscan_system_status","arguments":{}}}"""
+            val mcpBytes = mcpBody.toByteArray(Charsets.UTF_8)
+
+            val unauthMcp = sendRawHttp(
+                freePort,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nContent-Type: application/json\r\nContent-Length: ${mcpBytes.size}\r\nConnection: close\r\n\r\n$mcpBody"
+            )
+            assertTrue("Unauthenticated /mcp tools/call must return -32001", unauthMcp.contains("-32001"))
+
+            val authMcp = sendRawHttp(
+                freePort,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nAuthorization: Bearer $testToken\r\nContent-Type: application/json\r\nContent-Length: ${mcpBytes.size}\r\nConnection: close\r\n\r\n$mcpBody"
+            )
+            assertTrue("Authenticated /mcp must return 200 OK", authMcp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue("Authenticated /mcp must return result payload", authMcp.contains("\"result\""))
+            assertFalse("Authenticated /mcp must not return -32001", authMcp.contains("-32001"))
+
+            // 6. /status must require authentication (401 unauthenticated, 200 authenticated)
+            val unauthStatus = sendRawHttp(
+                freePort,
+                "GET /status HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("Unauthenticated /status must return 401", unauthStatus.startsWith("HTTP/1.1 401"))
+
+            val authStatus = sendRawHttp(
+                freePort,
+                "GET /status HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nAuthorization: Bearer $testToken\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("Authenticated /status must return 200 OK", authStatus.startsWith("HTTP/1.1 200 OK"))
+        } finally {
+            liveServer.stop()
+        }
+    }
+
+    @Test
+    fun `agentActivities redacts inline token arguments and never exposes secrets`() = runBlocking {
+        val req = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", 77)
+            put("method", "tools/call")
+            put("params", JSONObject().apply {
+                put("name", "wscan_system_status")
+                put("arguments", JSONObject().apply {
+                    put("token", testToken)
+                })
+            })
+        }.toString()
+
+        server.handleMcpRequest(req, isRequestAuthorized = false, clientAddress = "100.64.0.9")
+        val latest = server.agentActivities.value.firstOrNull()
+        assertNotNull("Activity entry must be recorded", latest)
+        assertFalse("Activity summary must NEVER contain raw auth token", latest!!.summary.contains(testToken))
+        assertTrue("Activity summary must redact token field", latest.summary.contains("[REDACTED]"))
+        assertEquals("100.64.0.9", server.lastAuthenticatedClient)
+    }
+
+    @Test
+    fun `executeDiagnostic enforces allowRoot and allowHostShellFallback policies`() = runBlocking {
+        val rootBlocked = IntegrationsManager.executeDiagnostic(
+            context = mockContext,
+            backend = IntegrationsManager.ExecutionBackend.ROOT,
+            command = "id",
+            allowRoot = false,
+            allowHostShellFallback = false
+        )
+        assertFalse(rootBlocked.success)
+        assertEquals(403, rootBlocked.exitCode)
+
+        val hostShellBlocked = IntegrationsManager.executeDiagnostic(
+            context = mockContext,
+            backend = IntegrationsManager.ExecutionBackend.ADB_SHELL,
+            command = "id",
+            allowRoot = false,
+            allowHostShellFallback = false
+        )
+        assertFalse(hostShellBlocked.success)
+        assertEquals(403, hostShellBlocked.exitCode)
+    }
+
+    @Test
+    fun `McpPermissionMode enforces READ_ONLY, GUARDED, and FULL policies on MCP tools and REST endpoints`() = runBlocking {
+        // 1. READ_ONLY: allows read tools, blocks execution, session start/stop, and frame ingest
+        AppPreferences.setMcpPermissionMode(mockContext, AppPreferences.McpPermissionMode.READ_ONLY)
+        val readOnlyStatus = JSONObject(server.executeToolCall(1, "wscan_session_list", JSONObject(), isRequestAuthorized = true))
+        assertTrue("wscan_session_list must succeed in READ_ONLY", readOnlyStatus.has("result"))
+
+        val readOnlyDiag = JSONObject(server.executeToolCall(2, "wscan_wifi_diagnostics", JSONObject(), isRequestAuthorized = true))
+        assertTrue("wscan_wifi_diagnostics must succeed in READ_ONLY", readOnlyDiag.has("result"))
+
+        val readOnlyExec = JSONObject(server.executeToolCall(3, "avf_run_command", JSONObject().put("command", "id"), isRequestAuthorized = true))
+        assertEquals(-32003, readOnlyExec.getJSONObject("error").getInt("code"))
+
+        val readOnlyStartSession = JSONObject(server.executeToolCall(4, "wscan_session_start", JSONObject().put("toolId", "tcpdump"), isRequestAuthorized = true))
+        assertEquals(-32003, readOnlyStartSession.getJSONObject("error").getInt("code"))
+
+        // 2. GUARDED: blocks raw shell avf_run_command, allows session tools (still allowlist-checked)
+        AppPreferences.setMcpPermissionMode(mockContext, AppPreferences.McpPermissionMode.GUARDED)
+        val guardedExec = JSONObject(server.executeToolCall(5, "avf_run_command", JSONObject().put("command", "id"), isRequestAuthorized = true))
+        assertEquals("GUARDED mode must block raw shell avf_run_command", -32003, guardedExec.getJSONObject("error").getInt("code"))
+
+        val guardedDisallowedTool = JSONObject(server.executeToolCall(6, "wscan_session_start", JSONObject().put("toolId", "rm"), isRequestAuthorized = true))
+        assertEquals("Non-allowlisted binary must be blocked by sandbox validator", -32003, guardedDisallowedTool.getJSONObject("error").getInt("code"))
+
+        // 3. Live REST socket checks for /api/sessions, /api/wifi/diagnostics, and /api/terminal mode gate
+        val freePort = java.net.ServerSocket(0).use { it.localPort }
+        val liveServer = AgentMcpServer(mockContext, port = freePort)
+        try {
+            assertTrue(liveServer.start(allowRemote = false))
+
+            val sessionsResp = sendRawHttp(
+                freePort,
+                "GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nAuthorization: Bearer $testToken\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("GET /api/sessions must return 200 OK", sessionsResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue("Response must report permissionMode guarded", sessionsResp.contains("\"permissionMode\":\"guarded\""))
+
+            val diagResp = sendRawHttp(
+                freePort,
+                "GET /api/wifi/diagnostics HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nAuthorization: Bearer $testToken\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue("GET /api/wifi/diagnostics must return 200 OK", diagResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue("Diagnostics JSON must contain readiness field", diagResp.contains("\"readiness\""))
+
+            val termBody = """{"command":"uname -a"}"""
+            val termResp = sendRawHttp(
+                freePort,
+                "POST /api/terminal HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nAuthorization: Bearer $testToken\r\nContent-Type: application/json\r\nContent-Length: ${termBody.length}\r\nConnection: close\r\n\r\n$termBody"
+            )
+            assertTrue("POST /api/terminal must return 403 Forbidden in GUARDED mode", termResp.startsWith("HTTP/1.1 403"))
+        } finally {
+            liveServer.stop()
+        }
+    }
+
+    @Test
+    fun `token rotation immediately revokes old token and clears lastAuthenticatedClient`() = runBlocking {
+        assertTrue(server.validateToken(testToken))
+        server.executeToolCall(1, "wscan_session_list", JSONObject(), isRequestAuthorized = true, clientAddress = "100.64.1.2")
+        assertEquals("100.64.1.2", server.lastAuthenticatedClient)
+
+        val rotated = AppPreferences.rotateMcpAuthToken(mockContext)
+        server.clearAuthenticatedClient()
+
+        assertNotEquals("Rotated token must differ from previous token", testToken, rotated)
+        assertFalse("Old token must be rejected immediately after rotation", server.validateToken(testToken))
+        assertTrue("New rotated token must be accepted", server.validateToken(rotated))
+        assertNull("lastAuthenticatedClient must clear on revocation", server.lastAuthenticatedClient)
+    }
+
+    @Test
+    fun `MCP tools list exposes remote session lifecycle and wifi diagnostics tools`() = runBlocking {
+        val listReq = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", 99)
+            put("method", "tools/list")
+        }.toString()
+        val resp = JSONObject(server.handleMcpRequest(listReq, isRequestAuthorized = false))
+        val tools = resp.getJSONObject("result").getJSONArray("tools")
+        val names = (0 until tools.length()).map { tools.getJSONObject(it).getString("name") }.toSet()
+        assertTrue(names.contains("wscan_session_start"))
+        assertTrue(names.contains("wscan_session_list"))
+        assertTrue(names.contains("wscan_session_stop"))
+        assertTrue(names.contains("wscan_wifi_diagnostics"))
+    }
+
+    private fun sendRawHttp(port: Int, rawRequest: String): String {
+        return java.net.Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5000
+            socket.getOutputStream().write(rawRequest.toByteArray(Charsets.UTF_8))
+            socket.getOutputStream().flush()
+            socket.getInputStream().bufferedReader(Charsets.UTF_8).readText()
         }
     }
 }

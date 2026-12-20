@@ -37,7 +37,13 @@ data class EnrichedScanResult(
     val vendorIdentities: List<String>,
     val rawIeCount: Int,
     val riskScore: Int,
-    val riskReasons: List<String>
+    val riskReasons: List<String>,
+    val isOwe: Boolean = false,
+    val isEnterprise: Boolean = false,
+    val isAdHoc: Boolean = false,
+    val securityTypes: List<String> = emptyList(),
+    val apMldMacAddress: String? = null,
+    val apMloLinkId: Int? = null
 ) {
     /**
      * Serializes to JSON for forwarding over local socket/MCP to AVF Linux tools (Kismet, Wireshark, etc.)
@@ -46,6 +52,7 @@ data class EnrichedScanResult(
         val ouis = vendorOuis.joinToString("\",\"", "\"", "\"")
         val tokens = securityTokens.joinToString("\",\"", "\"", "\"")
         val reasons = riskReasons.joinToString("\",\"", "\"", "\"")
+        val secTypes = securityTypes.joinToString("\",\"", "\"", "\"")
         return """{
             |"ssid":"${escapeJson(ssid)}",
             |"bssid":"$bssid",
@@ -60,13 +67,20 @@ data class EnrichedScanResult(
             |"is_rtt_responder":$isRttResponder,
             |"wifi_standard":"$wifiStandard",
             |"capabilities":"${escapeJson(capabilitiesRaw)}",
+            |"security_tokens":[${if (securityTokens.isEmpty()) "" else tokens}],
+            |"security_types":[${if (securityTypes.isEmpty()) "" else secTypes}],
             |"security_summary":"$securitySummary",
             |"is_wps":$isWpsEnabled,
             |"is_open":$isOpen,
+            |"is_owe":$isOwe,
+            |"is_enterprise":$isEnterprise,
+            |"is_adhoc":$isAdHoc,
             |"is_wep":$isWep,
             |"is_wpa3":$isWpa3,
             |"is_wpa2":$isWpa2,
             |"country_code":${countryCode?.let { "\"$it\"" } ?: "null"},
+            |"ap_mld_mac":${apMldMacAddress?.let { "\"$it\"" } ?: "null"},
+            |"ap_mlo_link_id":${apMloLinkId ?: "null"},
             |"vendor_ouis":[${if (vendorOuis.isEmpty()) "" else ouis}],
             |"vendor_identities":[${if (vendorIdentities.isEmpty()) "" else vendorIdentities.joinToString("\",\"", "\"", "\"")}],
             |"raw_ie_count":$rawIeCount,
@@ -116,22 +130,9 @@ object EnrichedScanParser {
         val standard = parseWifiStandard(scanResult)
         val capabilitiesRaw = scanResult.capabilities ?: ""
         val securityTokens = parseSecurityTokens(capabilitiesRaw)
-
-        val isOpen = isNetworkOpen(capabilitiesRaw)
-        val isWep = capabilitiesRaw.contains("WEP", ignoreCase = true)
-        val isWpa3 = capabilitiesRaw.contains("SAE", ignoreCase = true) || capabilitiesRaw.contains("WPA3", ignoreCase = true)
-        val isWpa2 = capabilitiesRaw.contains("WPA2", ignoreCase = true) || capabilitiesRaw.contains("RSN", ignoreCase = true)
-        val isWps = capabilitiesRaw.contains("WPS", ignoreCase = true)
-
-        val securitySummary = when {
-            isOpen -> "Open (Unencrypted)"
-            isWep -> "WEP (Insecure)"
-            isWpa3 && isWpa2 -> "WPA3 / WPA2 Mixed"
-            isWpa3 -> "WPA3-SAE"
-            isWpa2 -> "WPA2-PSK"
-            capabilitiesRaw.contains("WPA", ignoreCase = true) -> "WPA-TKIP (Obsolete)"
-            else -> capabilitiesRaw.ifBlank { "Unknown" }
-        }
+        val parsedCaps = parseCapabilitiesFlags(capabilitiesRaw)
+        val securityTypes = parseApi33SecurityTypes(scanResult)
+        val (mldMac, mloLinkId) = parseApi33Mlo(scanResult)
 
         // Parse Information Elements (IE 221 vendor OUIs, IE 7 country)
         val ieData = parseInformationElements(scanResult)
@@ -140,17 +141,21 @@ object EnrichedScanParser {
         val riskReasons = mutableListOf<String>()
         var score = 0
 
-        if (isOpen) {
+        if (parsedCaps.isOpen) {
             score += 40
             riskReasons.add("Unencrypted open network transmits data in plaintext")
         }
-        if (isWep) {
+        if (parsedCaps.isWep) {
             score += 65
             riskReasons.add("Obsolete WEP cipher is trivially cracked in minutes")
         }
-        if (isWps) {
+        if (parsedCaps.isWps) {
             score += 20
             riskReasons.add("WPS enabled - vulnerable to offline PIN brute-force")
+        }
+        if (parsedCaps.isAdHoc) {
+            score += 20
+            riskReasons.add("Ad-Hoc (IBSS) peer-to-peer beacon detected")
         }
         if (ssid.isEmpty()) {
             score += 15
@@ -177,18 +182,24 @@ object EnrichedScanParser {
             wifiStandard = standard,
             capabilitiesRaw = capabilitiesRaw,
             securityTokens = securityTokens,
-            securitySummary = securitySummary,
-            isWpsEnabled = isWps,
-            isOpen = isOpen,
-            isWep = isWep,
-            isWpa3 = isWpa3,
-            isWpa2 = isWpa2,
+            securitySummary = parsedCaps.securitySummary,
+            isWpsEnabled = parsedCaps.isWps,
+            isOpen = parsedCaps.isOpen,
+            isWep = parsedCaps.isWep,
+            isWpa3 = parsedCaps.isWpa3,
+            isWpa2 = parsedCaps.isWpa2,
             countryCode = ieData.countryCode,
             vendorOuis = ieData.vendorOuis,
             vendorIdentities = ieData.vendorIdentities,
             rawIeCount = ieData.totalIes,
             riskScore = score.coerceIn(0, 100),
-            riskReasons = riskReasons
+            riskReasons = riskReasons,
+            isOwe = parsedCaps.isOwe,
+            isEnterprise = parsedCaps.isEnterprise,
+            isAdHoc = parsedCaps.isAdHoc,
+            securityTypes = securityTypes,
+            apMldMacAddress = mldMac,
+            apMloLinkId = mloLinkId
         )
     }
 
@@ -228,15 +239,107 @@ object EnrichedScanParser {
         return "Standard"
     }
 
-    private fun parseSecurityTokens(capabilities: String): List<String> {
+    data class ParsedCapabilities(
+        val isOpen: Boolean,
+        val isOwe: Boolean,
+        val isWep: Boolean,
+        val isWpa2: Boolean,
+        val isWpa3: Boolean,
+        val isEnterprise: Boolean,
+        val isWps: Boolean,
+        val isAdHoc: Boolean,
+        val securitySummary: String
+    )
+
+    fun parseCapabilitiesFlags(capabilities: String): ParsedCapabilities {
+        val upper = capabilities.uppercase()
+        val isOwe = upper.contains("OWE")
+        val isWep = upper.contains("WEP")
+        val isWpa3 = upper.contains("SAE") || upper.contains("WPA3") || upper.contains("EAP_SUITE_B_192")
+        val isWpa2 = upper.contains("WPA2") || upper.contains("RSN")
+        val isEnterprise = upper.contains("EAP")
+        val isWps = upper.contains("WPS")
+        val isAdHoc = upper.contains("[IBSS]")
+        val isOpen = isNetworkOpen(capabilities)
+
+        val summary = when {
+            isOwe -> if (upper.contains("OWE_TRANSITION")) "OWE Transition (Enhanced Open)" else "OWE (Enhanced Open)"
+            isOpen -> "Open (Unencrypted)"
+            isWep -> "WEP (Insecure)"
+            isWpa3 && isEnterprise -> "WPA3-Enterprise"
+            isWpa3 && isWpa2 -> "WPA3 / WPA2 Mixed"
+            isWpa3 -> "WPA3-SAE"
+            isWpa2 && isEnterprise -> "WPA2-Enterprise"
+            isWpa2 -> "WPA2-PSK"
+            upper.contains("WPA") -> if (isEnterprise) "WPA-Enterprise (Obsolete)" else "WPA-TKIP (Obsolete)"
+            else -> capabilities.ifBlank { "Unknown" }
+        }
+
+        return ParsedCapabilities(
+            isOpen = isOpen,
+            isOwe = isOwe,
+            isWep = isWep,
+            isWpa2 = isWpa2,
+            isWpa3 = isWpa3,
+            isEnterprise = isEnterprise,
+            isWps = isWps,
+            isAdHoc = isAdHoc,
+            securitySummary = summary
+        )
+    }
+
+    fun parseSecurityTokens(capabilities: String): List<String> {
         val regex = Regex("\\[(.*?)\\]")
         return regex.findAll(capabilities).map { it.groupValues[1] }.toList()
     }
 
-    private fun isNetworkOpen(capabilities: String): Boolean {
+    fun isNetworkOpen(capabilities: String): Boolean {
         if (capabilities.isBlank()) return true
         val upper = capabilities.uppercase()
-        return !upper.contains("WPA") && !upper.contains("WEP") && !upper.contains("SAE") && !upper.contains("EAP")
+        return !upper.contains("WPA") &&
+            !upper.contains("WEP") &&
+            !upper.contains("SAE") &&
+            !upper.contains("EAP") &&
+            !upper.contains("RSN") &&
+            !upper.contains("OWE") &&
+            !upper.contains("WAPI")
+    }
+
+    private fun parseApi33SecurityTypes(scanResult: ScanResult): List<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return emptyList()
+        return try {
+            scanResult.securityTypes.map { type ->
+                when (type) {
+                    0 -> "OPEN"
+                    1 -> "WEP"
+                    2 -> "PSK"
+                    3 -> "EAP"
+                    4 -> "SAE"
+                    5 -> "EAP_WPA3_ENTERPRISE_192_BIT"
+                    6 -> "OWE"
+                    7 -> "WAPI_PSK"
+                    8 -> "WAPI_CERT"
+                    9 -> "EAP_WPA3_ENTERPRISE"
+                    11 -> "PASSPOINT_R1_R2"
+                    12 -> "PASSPOINT_R3"
+                    13 -> "DPP"
+                    else -> "TYPE_$type"
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun parseApi33Mlo(scanResult: ScanResult): Pair<String?, Int?> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null to null
+        return try {
+            val mldMac = scanResult.apMldMacAddress?.toString()
+            val linkId = scanResult.apMloLinkId.takeIf { it >= 0 }
+            mldMac to linkId
+        } catch (_: Throwable) {
+            null to null
+        }
     }
 
     private data class ParsedIes(

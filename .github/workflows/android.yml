@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main, "copilot/**"]
+    branches: [main, "copilot/**", "fix/**"]
     paths:
       - "app/**"
       - "gradle/**"

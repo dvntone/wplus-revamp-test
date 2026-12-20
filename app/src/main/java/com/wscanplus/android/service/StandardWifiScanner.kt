@@ -28,7 +28,12 @@ class StandardWifiScanner(
 ) : WifiScanner {
 
     override suspend fun scan(): List<ScanResult> = withContext(Dispatchers.IO) {
-        if (!wifiManager.isWifiEnabled) {
+        if (context != null) {
+            val readiness = com.wscanplus.android.core.WifiDiagnostics.checkReadiness(context)
+            if (readiness != com.wscanplus.android.core.WifiDiagnostics.ScanReadiness.READY) {
+                Log.w(TAG, "Wi-Fi scan readiness check failed: ${readiness.displayName} — ${readiness.actionableHint}")
+            }
+        } else if (!wifiManager.isWifiEnabled) {
             Log.w(TAG, "Wi-Fi is disabled on device; cannot initiate active radio sweep")
         }
 

@@ -23,6 +23,7 @@ object IntegrationsManager {
     private const val TAG = "IntegrationsManager"
 
     // ── Pixel AVF Terminal constants ──────────────────────────────────────────
+    const val PKG_ANDROID_VIRTUALIZATION_TERMINAL = "com.android.virtualization.terminal"
     const val PKG_PIXEL_TERMINAL = "com.google.android.virtualmachine.terminal"
     const val PKG_AOSP_TERMINAL = "com.android.virtualmachine.terminal"
     const val FEATURE_VIRTUALIZATION = "android.software.virtualization"
@@ -63,6 +64,7 @@ object IntegrationsManager {
         val avfSupported = hasVirtualizationFeature || hasVirtualMachineService || Build.VERSION.SDK_INT >= 34
 
         val installedPkg = when {
+            isPackageInstalled(context, PKG_ANDROID_VIRTUALIZATION_TERMINAL) -> PKG_ANDROID_VIRTUALIZATION_TERMINAL
             isPackageInstalled(context, PKG_PIXEL_TERMINAL) -> PKG_PIXEL_TERMINAL
             isPackageInstalled(context, PKG_AOSP_TERMINAL) -> PKG_AOSP_TERMINAL
             else -> null
@@ -70,7 +72,7 @@ object IntegrationsManager {
 
         val desc = when {
             installedPkg != null ->
-                "Native Pixel Linux VM Terminal app is installed and ready."
+                "Native Pixel Linux VM Terminal app ($installedPkg) is installed and ready."
             isPixel && avfSupported ->
                 "Pixel AVF supported. Enable 'Linux terminal' in Settings → System → Developer options."
             avfSupported ->
@@ -91,7 +93,7 @@ object IntegrationsManager {
 
     fun launchPixelTerminal(context: Context): Boolean {
         val info = getPixelAvfInfo(context)
-        val targetPkg = info.installedTerminalPkg ?: PKG_PIXEL_TERMINAL
+        val targetPkg = info.installedTerminalPkg ?: PKG_ANDROID_VIRTUALIZATION_TERMINAL
 
         val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPkg)
         if (launchIntent != null) {
@@ -415,13 +417,23 @@ object IntegrationsManager {
     suspend fun executeDiagnostic(
         context: Context,
         backend: ExecutionBackend,
-        command: String
+        command: String,
+        allowRoot: Boolean = true,
+        allowHostShellFallback: Boolean = true
     ): ExecutionResult = withContext(Dispatchers.IO) {
         when (backend) {
             ExecutionBackend.SHIZUKU -> {
                 executeShizukuCommand(command)
             }
             ExecutionBackend.ROOT -> {
+                if (!allowRoot) {
+                    return@withContext ExecutionResult(
+                        success = false,
+                        exitCode = 403,
+                        output = "",
+                        error = "Root command execution is disabled by policy."
+                    )
+                }
                 executeRootCommand(command)
             }
             ExecutionBackend.TERMUX -> {
@@ -443,10 +455,18 @@ object IntegrationsManager {
                 )
             }
             ExecutionBackend.ADB_SHELL -> {
+                if (!allowHostShellFallback) {
+                    return@withContext ExecutionResult(
+                        success = false,
+                        exitCode = 403,
+                        output = "",
+                        error = "Android host shell fallback is disabled for remote/AVF execution."
+                    )
+                }
                 execLocalShell(command)
             }
             ExecutionBackend.AUTO -> {
-                // Priority: AVF (if reachable) -> Shizuku -> Root -> Termux -> Local Shell
+                // Priority: AVF (if reachable) -> Shizuku -> Root (if allowed) -> Termux -> Local Shell (if allowed)
                 val avfState = PixelAvfDebianGuest.probeGuestState(context)
                 if (avfState.isReachable && avfState.isExecutionVerified) {
                     val res = PixelAvfDebianGuest.executeGuestCommand(context, command)
@@ -457,7 +477,7 @@ object IntegrationsManager {
                 val shizuku = getShizukuStatus(context)
                 if (shizuku.isPermissionGranted) {
                     executeShizukuCommand(command)
-                } else if (getRootInfo(context).isSuBinaryFound) {
+                } else if (allowRoot && getRootInfo(context).isSuBinaryFound) {
                     val rootRes = executeRootCommand(command)
                     if (rootRes.success) rootRes else executeShizukuCommand(command)
                 } else {
@@ -468,7 +488,16 @@ object IntegrationsManager {
                             return@withContext ExecutionResult(termuxRes.success, termuxRes.exitCode, termuxRes.stdout, termuxRes.stderr)
                         }
                     }
-                    execLocalShell(command)
+                    if (allowHostShellFallback) {
+                        execLocalShell(command)
+                    } else {
+                        ExecutionResult(
+                            success = false,
+                            exitCode = -1,
+                            output = "",
+                            error = "No authorized guest or privileged backend reachable (AVF Debian unreachable; Android host shell was not substituted)."
+                        )
+                    }
                 }
             }
         }

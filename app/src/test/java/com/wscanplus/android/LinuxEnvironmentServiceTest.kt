@@ -1,10 +1,43 @@
 package com.wscanplus.android.core
 
+import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.lang.reflect.Proxy
 
 class LinuxEnvironmentServiceTest {
+
+    private val testToken = "0123456789abcdef0123456789abcdef"
+
+    private fun createMockContext(): Context {
+        val mockEditor = Proxy.newProxyInstance(
+            SharedPreferences.Editor::class.java.classLoader,
+            arrayOf(SharedPreferences.Editor::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "apply", "commit" -> true
+                else -> null
+            }
+        } as SharedPreferences.Editor
+
+        val mockPrefs = Proxy.newProxyInstance(
+            SharedPreferences::class.java.classLoader,
+            arrayOf(SharedPreferences::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "getString" -> testToken
+                "edit" -> mockEditor
+                else -> null
+            }
+        } as SharedPreferences
+
+        return object : android.content.ContextWrapper(null) {
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = mockPrefs
+            override fun getApplicationContext(): Context = this
+        }
+    }
 
     @Test
     fun `sandbox working directory is properly defined`() {
@@ -22,18 +55,75 @@ class LinuxEnvironmentServiceTest {
     }
 
     @Test
-    fun `orchestrateTool blocks non-whitelisted binaries with 403 status`() {
-        runBlocking {
-            // Test with a dummy / null-safe context call or non-whitelisted binary
-            val blockedRequest = LinuxEnvironmentService.ToolOrchestrationRequest(
-                toolId = "nc", // netcat is not in ALLOWED_SECURITY_BINARIES
-                arguments = listOf("-l", "4444")
-            )
+    fun `orchestrateTool enforces auth, allowlist, path validation, and argument sanitization`() = runBlocking {
+        val ctx = createMockContext()
 
-            // If context is required, we can check that allowlist validation triggers before context usage
-            // or mock context. Let's inspect orchestrateTool:
-            // orchestrateTool checks expectedToken from context, then checks ALLOWED_SECURITY_BINARIES.
-        }
+        // 1. Missing or wrong token -> 401 AUTH_GATE
+        val unauthRes = LinuxEnvironmentService.orchestrateTool(
+            context = ctx,
+            request = LinuxEnvironmentService.ToolOrchestrationRequest(
+                toolId = "uname",
+                authToken = "wrong_token"
+            )
+        )
+        assertFalse(unauthRes.success)
+        assertEquals(401, unauthRes.exitCode)
+        assertEquals("AUTH_GATE", unauthRes.executionChannel)
+
+        // 2. Non-whitelisted binary -> 403 SANDBOX_VALIDATOR
+        val blockedRes = LinuxEnvironmentService.orchestrateTool(
+            context = ctx,
+            request = LinuxEnvironmentService.ToolOrchestrationRequest(
+                toolId = "nc",
+                arguments = listOf("-l", "4444"),
+                authToken = testToken
+            )
+        )
+        assertFalse(blockedRes.success)
+        assertEquals(403, blockedRes.exitCode)
+        assertEquals("SANDBOX_VALIDATOR", blockedRes.executionChannel)
+
+        // 3. Path traversal in workingDirectory -> 400 PATH_VALIDATOR
+        val traversalRes = LinuxEnvironmentService.orchestrateTool(
+            context = ctx,
+            request = LinuxEnvironmentService.ToolOrchestrationRequest(
+                toolId = "uname",
+                arguments = listOf("-a"),
+                workingDirectory = "/tmp/../etc",
+                authToken = testToken
+            )
+        )
+        assertFalse(traversalRes.success)
+        assertEquals(400, traversalRes.exitCode)
+        assertEquals("PATH_VALIDATOR", traversalRes.executionChannel)
+
+        // 4. Shell injection in arguments -> 400 ARGUMENT_VALIDATOR
+        val injectionRes = LinuxEnvironmentService.orchestrateTool(
+            context = ctx,
+            request = LinuxEnvironmentService.ToolOrchestrationRequest(
+                toolId = "uname",
+                arguments = listOf("-a; id"),
+                authToken = testToken
+            )
+        )
+        assertFalse(injectionRes.success)
+        assertEquals(400, injectionRes.exitCode)
+        assertEquals("ARGUMENT_VALIDATOR", injectionRes.executionChannel)
+    }
+
+    @Test
+    fun `installPackage and addAptRepository reject malformed or injected inputs before execution`() = runBlocking {
+        val ctx = createMockContext()
+        val badPkg = LinuxEnvironmentService.installPackage(ctx, "kismet; id")
+        assertFalse(badPkg.success)
+        assertTrue(badPkg.error!!.contains("Invalid Debian package name"))
+
+        val badRepo = LinuxEnvironmentService.addAptRepository(ctx, "deb https://example.com stable main\nmalicious")
+        assertFalse(badRepo.success)
+        assertTrue(badRepo.error!!.contains("Invalid APT source line"))
+
+        val nonDebRepo = LinuxEnvironmentService.addAptRepository(ctx, "rm -rf /")
+        assertFalse(nonDebRepo.success)
     }
 
     @Test
@@ -174,7 +264,7 @@ class LinuxEnvironmentServiceTest {
     }
 
     @Test
-    fun `ALLOWED_SECURITY_BINARIES contains required security tools and process signals`() {
+    fun `ALLOWED_SECURITY_BINARIES contains required security tools and excludes pkill`() {
         val allowlist = LinuxEnvironmentService.ALLOWED_SECURITY_BINARIES
         assertTrue(allowlist.contains("kismet"))
         assertTrue(allowlist.contains("tcpdump"))
@@ -182,7 +272,7 @@ class LinuxEnvironmentServiceTest {
         assertTrue(allowlist.contains("iw"))
         assertTrue(allowlist.contains("aircrack-ng"))
         assertTrue(allowlist.contains("kill"))
-        assertTrue(allowlist.contains("pkill"))
+        assertFalse("System-wide pkill must be excluded from allowlist", allowlist.contains("pkill"))
 
         // Disallow dangerous or arbitrary binaries
         assertFalse(allowlist.contains("nc"))
@@ -193,10 +283,15 @@ class LinuxEnvironmentServiceTest {
     }
 
     @Test
-    fun `validateAndEscapeArgument allows valid safe arguments and wraps spaced arguments`() {
+    fun `validateAndEscapeArgument allows safe tokens and single-quotes spaces, globs, quotes, and tildes`() {
         assertEquals("wlan0", LinuxEnvironmentService.validateAndEscapeArgument("wlan0"))
         assertEquals("-i", LinuxEnvironmentService.validateAndEscapeArgument("-i"))
         assertEquals("'My Network'", LinuxEnvironmentService.validateAndEscapeArgument("My Network"))
+        assertEquals("'*.pcap'", LinuxEnvironmentService.validateAndEscapeArgument("*.pcap"))
+        assertEquals("'~/captures'", LinuxEnvironmentService.validateAndEscapeArgument("~/captures"))
+        assertEquals("'foo'\\''bar'", LinuxEnvironmentService.validateAndEscapeArgument("foo'bar"))
+        assertEquals("'\"quoted\"'", LinuxEnvironmentService.validateAndEscapeArgument("\"quoted\""))
+        assertEquals("'#comment'", LinuxEnvironmentService.validateAndEscapeArgument("#comment"))
     }
 
     @Test

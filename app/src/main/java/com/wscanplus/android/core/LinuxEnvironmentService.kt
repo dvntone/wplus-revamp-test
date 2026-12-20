@@ -134,7 +134,7 @@ object LinuxEnvironmentService {
         "iw", "iwconfig", "iwlist", "hcxdumptool", "hcxpcapngtool",
         "rtl_tcp", "rtl_433", "hackrf_info", "nmap", "suricata",
         "uname", "which", "cat", "ps", "ls", "echo", "id", "uptime", "free",
-        "kill", "pkill"
+        "kill"
     )
 
     // ── Availability detection ────────────────────────────────────────────────
@@ -143,14 +143,18 @@ object LinuxEnvironmentService {
      * Returns true when the Android Linux VM / Pixel AVF Terminal is available.
      */
     fun isLinuxVmAvailable(context: Context): Boolean {
-        val terminalAppInstalled = try {
-            context.packageManager.getPackageInfo(IntegrationsManager.PKG_PIXEL_TERMINAL, 0)
-            true
-        } catch (_: Exception) {
+        val terminalPackages = listOf(
+            IntegrationsManager.PKG_ANDROID_VIRTUALIZATION_TERMINAL,
+            IntegrationsManager.PKG_PIXEL_TERMINAL,
+            IntegrationsManager.PKG_AOSP_TERMINAL
+        )
+        val terminalAppInstalled = terminalPackages.any { pkg ->
             try {
-                context.packageManager.getPackageInfo(IntegrationsManager.PKG_AOSP_TERMINAL, 0)
+                context.packageManager.getPackageInfo(pkg, 0)
                 true
-            } catch (_: Exception) { false }
+            } catch (_: Exception) {
+                false
+            }
         }
         if (terminalAppInstalled) return true
 
@@ -335,11 +339,22 @@ object LinuxEnvironmentService {
         _isProbingBinaries.value = true
         _lastProbeError.value = null
         try {
+            if (binaries.isEmpty()) {
+                _installedBinaries.value = emptyList()
+                return@withContext emptyList()
+            }
+            val binNameRegex = Regex("""^[a-zA-Z0-9_\-\.]+$""")
+            for (bin in binaries) {
+                require(binNameRegex.matches(bin)) {
+                    "Prohibited binary name contains invalid characters: $bin"
+                }
+            }
+
             val env = getEnvironment(context)
             val isAvf = env == LinuxEnvironment.ANDROID_LINUX_VM
 
             // 1. Batch locate binaries via 'which' inside the Debian VM
-            val whichCmd = "which " + binaries.joinToString(" ") + " 2>/dev/null"
+            val whichCmd = "which " + binaries.joinToString(" ") { shellSingleQuote(it) } + " 2>/dev/null"
             val whichRes = if (isAvf) {
                 PixelAvfDebianGuest.executeGuestCommand(context, whichCmd, host, port, timeoutSeconds = 6)
             } else if (env == LinuxEnvironment.TERMUX) {
@@ -363,7 +378,29 @@ object LinuxEnvironmentService {
                 )
             }
 
-            val foundPaths = parseWhichPaths(whichRes.stdout)
+            if (isAvf && !whichRes.verifiedDebianEnvironment) {
+                _lastProbeError.value = whichRes.stderr ?: "AVF Debian guest not reachable or unverified"
+                val unreachable = binaries.map { bin ->
+                    InstalledBinaryInfo(
+                        binary = bin,
+                        displayName = getBinaryDisplayName(bin),
+                        isInstalled = false,
+                        version = null,
+                        binaryPath = null,
+                        category = getBinaryCategory(bin),
+                        executionChannel = whichRes.executionChannel,
+                        lastProbedTimestamp = System.currentTimeMillis()
+                    )
+                }
+                _installedBinaries.value = unreachable
+                return@withContext unreachable
+            }
+
+            val foundPaths = if (whichRes.success || whichRes.stdout.isNotBlank()) {
+                parseWhichPaths(whichRes.stdout)
+            } else {
+                emptyMap()
+            }
 
             // 2. Query version string for each located binary
             val results = binaries.map { bin ->
@@ -448,6 +485,11 @@ object LinuxEnvironmentService {
         port: Int = PixelAvfDebianGuest.DEFAULT_SSH_PORT,
         timeoutSeconds: Long = 4L
     ): List<GuestToolInfo> = withContext(Dispatchers.IO) {
+        if (tools.isEmpty() || searchPaths.isEmpty()) {
+            _guestTools.value = emptyList()
+            return@withContext emptyList()
+        }
+
         val env = getEnvironment(context)
         val isAvf = env == LinuxEnvironment.ANDROID_LINUX_VM
 
@@ -481,8 +523,8 @@ object LinuxEnvironmentService {
                 }
             }
 
-            val toolsArg = tools.joinToString(" ")
-            val dirsArg = searchPaths.joinToString(" ")
+            val toolsArg = tools.joinToString(" ") { shellSingleQuote(it) }
+            val dirsArg = searchPaths.joinToString(" ") { shellSingleQuote(it) }
             val scanCmd = "for bin in $toolsArg; do for dir in $dirsArg; do if [ -x \"\$dir/\$bin\" ]; then echo \"FOUND:\$bin:\$dir/\$bin\"; break; fi; done; done"
 
             val scanRes = if (isAvf) {
@@ -500,7 +542,21 @@ object LinuxEnvironmentService {
             }
 
             if (isAvf && !scanRes.verifiedDebianEnvironment) {
-                Log.w(TAG, "probeGuestTools: Execution channel is not verified Debian environment: ${scanRes.executionChannel}")
+                val errMsg = scanRes.stderr?.ifBlank { null }
+                    ?: "Guest execution channel '${scanRes.executionChannel}' is not verified as Debian"
+                Log.w(TAG, "probeGuestTools: $errMsg")
+                val unverifiedList = tools.map { tool ->
+                    GuestToolInfo(
+                        name = tool,
+                        isInstalled = false,
+                        path = null,
+                        version = null,
+                        executionChannel = scanRes.executionChannel,
+                        error = errMsg
+                    )
+                }
+                _guestTools.value = unverifiedList
+                return@withContext unverifiedList
             }
 
             if (!scanRes.success && scanRes.stdout.isBlank()) {
@@ -712,9 +768,9 @@ object LinuxEnvironmentService {
     ): ToolOrchestrationResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
 
-        // 1. Verify caller authentication: mandatory authorization token (fail closed)
+        // 1. Verify caller authentication: mandatory authorization token (fail closed, constant-time)
         val expectedToken = AppPreferences.getOrCreateMcpAuthToken(context)
-        if (request.authToken.isNullOrBlank() || request.authToken != expectedToken) {
+        if (!AppPreferences.constantTimeEquals(request.authToken, expectedToken)) {
             Log.w(TAG, "Unauthorized tool orchestration attempt for tool '${request.toolId}'")
             return@withContext ToolOrchestrationResult(
                 success = false,
@@ -836,7 +892,7 @@ object LinuxEnvironmentService {
     // ── Tool Session Management ───────────────────────────────────────────────
 
     /**
-     * Start a named background tool session with proven session PID tracking.
+     * Start a named background tool session with proven session PID tracking ($!).
      * Callers must provide an explicit authorization token; local fallback is prohibited.
      */
     suspend fun startToolSession(
@@ -847,59 +903,106 @@ object LinuxEnvironmentService {
         authToken: String? = null
     ): ToolSession = withContext(Dispatchers.IO) {
         val sessionId = UUID.randomUUID().toString().take(8)
+        val startMs = System.currentTimeMillis()
 
-        // Strict authorization check: caller must explicitly supply the token
+        // Strict authorization check: caller must explicitly supply the token (constant-time)
         val expectedToken = AppPreferences.getOrCreateMcpAuthToken(context)
-        if (authToken.isNullOrBlank() || authToken != expectedToken) {
+        if (!AppPreferences.constantTimeEquals(authToken, expectedToken)) {
             Log.w(TAG, "Unauthorized startToolSession invocation attempt for session '$sessionName'")
             return@withContext ToolSession(
                 sessionId = sessionId,
                 toolId = toolId,
                 sessionName = sessionName,
                 pid = null,
-                startTimeMs = System.currentTimeMillis(),
+                startTimeMs = startMs,
                 executionChannel = "AUTH_GATE",
                 isRunning = false
             )
         }
 
-        // Orchestrate background process execution
-        val pidFile = "$SANDBOX_WORKING_DIR/session_${sessionId}.pid"
-        val req = ToolOrchestrationRequest(
-            toolId = toolId,
-            arguments = arguments,
-            requiresSudo = true,
-            timeoutSeconds = 15,
-            authToken = authToken
-        )
-
-        val res = orchestrateTool(context, req)
-
-        // Probe guest for the verified process PID matching this tool
-        var verifiedPid: Int? = null
-        if (res.success) {
-            val pidQuery = ToolOrchestrationRequest(
-                toolId = "ps",
-                arguments = listOf("-C", toolId, "-o", "pid="),
-                authToken = authToken,
-                timeoutSeconds = 5
+        // Validate binary against allowlist
+        val baseBinary = toolId.trim().lowercase()
+        if (!ALLOWED_SECURITY_BINARIES.contains(baseBinary)) {
+            Log.w(TAG, "Blocked startToolSession for non-whitelisted binary '$baseBinary'")
+            return@withContext ToolSession(
+                sessionId = sessionId,
+                toolId = baseBinary,
+                sessionName = sessionName,
+                pid = null,
+                startTimeMs = startMs,
+                executionChannel = "SANDBOX_VALIDATOR",
+                isRunning = false
             )
-            val pidRes = orchestrateTool(context, pidQuery)
-            if (pidRes.success && pidRes.stdout.isNotBlank()) {
-                verifiedPid = pidRes.stdout.trim().lines().lastOrNull()?.trim()?.toIntOrNull()
+        }
+
+        val fullArgString = try {
+            buildValidatedArgumentString(null, arguments)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "startToolSession argument validation failure: ${e.message}")
+            return@withContext ToolSession(
+                sessionId = sessionId,
+                toolId = baseBinary,
+                sessionName = sessionName,
+                pid = null,
+                startTimeMs = startMs,
+                executionChannel = "ARGUMENT_VALIDATOR",
+                isRunning = false
+            )
+        }
+
+        val pidFile = "$SANDBOX_WORKING_DIR/session_${sessionId}.pid"
+        val safeWorkDir = shellSingleQuote(SANDBOX_WORKING_DIR)
+        val safePidFile = shellSingleQuote(pidFile)
+        val rawCmd = if (fullArgString.isNotBlank()) "$baseBinary $fullArgString" else baseBinary
+        // Spawn detached background process and echo the exact child PID ($!)
+        val launchCmd = "mkdir -p $safeWorkDir && cd $safeWorkDir && nohup $rawCmd >/dev/null 2>&1 & echo \$! > $safePidFile && cat $safePidFile"
+
+        val env = getEnvironment(context)
+        val execRes = when (env) {
+            LinuxEnvironment.ANDROID_LINUX_VM -> PixelAvfDebianGuest.executeGuestCommand(
+                context = context,
+                command = launchCmd,
+                timeoutSeconds = 15
+            )
+            LinuxEnvironment.TERMUX -> {
+                val tRes = TermuxBridge.executeCommand(context, launchCmd, timeoutSeconds = 15)
+                PixelAvfDebianGuest.GuestExecutionResult(
+                    success = tRes.success,
+                    exitCode = tRes.exitCode,
+                    stdout = tRes.stdout,
+                    stderr = tRes.stderr,
+                    verifiedDebianEnvironment = false,
+                    executionChannel = tRes.executionChannel
+                )
             }
+            LinuxEnvironment.NONE -> PixelAvfDebianGuest.GuestExecutionResult(
+                success = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "No Linux execution environment available",
+                verifiedDebianEnvironment = false,
+                executionChannel = "NONE"
+            )
+        }
+
+        val verifiedPid = if (execRes.success) {
+            execRes.stdout.trim().lines().lastOrNull()?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+        } else {
+            null
         }
 
         val session = ToolSession(
             sessionId = sessionId,
-            toolId = toolId,
+            toolId = baseBinary,
             sessionName = sessionName,
             pid = verifiedPid,
-            startTimeMs = System.currentTimeMillis(),
-            executionChannel = res.executionChannel,
-            isRunning = res.success
+            startTimeMs = startMs,
+            executionChannel = execRes.executionChannel,
+            isRunning = execRes.success && verifiedPid != null
         )
-        activeSessions[sessionId] = session
+        if (session.isRunning) {
+            activeSessions[sessionId] = session
+        }
         session
     }
 
@@ -912,18 +1015,18 @@ object LinuxEnvironmentService {
             val session = activeSessions[sessionId] ?: return@withContext false
 
             val expectedToken = AppPreferences.getOrCreateMcpAuthToken(context)
-            if (authToken.isNullOrBlank() || authToken != expectedToken) {
+            if (!AppPreferences.constantTimeEquals(authToken, expectedToken)) {
                 Log.w(TAG, "Unauthorized stopToolSession invocation attempt for session $sessionId")
                 return@withContext false
             }
 
             // Target the verified session PID specifically rather than global process name
             val targetPid = session.pid
-            val killReq = if (targetPid != null) {
+            val killReq = if (targetPid != null && targetPid > 0) {
                 ToolOrchestrationRequest(
                     toolId = "kill",
                     arguments = listOf("-TERM", targetPid.toString()),
-                    requiresSudo = true,
+                    requiresSudo = false,
                     timeoutSeconds = 5,
                     authToken = authToken
                 )
@@ -964,7 +1067,7 @@ object LinuxEnvironmentService {
 
         when (env) {
             LinuxEnvironment.ANDROID_LINUX_VM -> {
-                val effectiveCmd = if (requiresSudo) "sudo sh -c '$command'" else command
+                val effectiveCmd = if (requiresSudo) "sudo sh -c ${shellSingleQuote(command)}" else command
                 val res = PixelAvfDebianGuest.executeGuestCommand(
                     context = context,
                     command = effectiveCmd,
@@ -979,7 +1082,7 @@ object LinuxEnvironmentService {
                 )
             }
             LinuxEnvironment.TERMUX -> {
-                val effectiveCmd = if (requiresSudo) "su -c '$command'" else command
+                val effectiveCmd = if (requiresSudo) "su -c ${shellSingleQuote(command)}" else command
                 val res = TermuxBridge.executeCommand(context, effectiveCmd, timeoutSeconds)
                 CommandResult(
                     success = res.success,
@@ -1005,24 +1108,46 @@ object LinuxEnvironmentService {
      * Install a package in the active Linux environment.
      * Equivalent to `sudo apt-get install -y <packageName>`.
      */
-    suspend fun installPackage(context: Context, packageName: String): CommandResult =
-        runCommand(
+    suspend fun installPackage(context: Context, packageName: String): CommandResult {
+        val trimmed = packageName.trim()
+        if (!Regex("""^[a-zA-Z0-9][a-zA-Z0-9.+:-]*$""").matches(trimmed)) {
+            return CommandResult(
+                success = false,
+                output = null,
+                error = "Invalid Debian package name: '$packageName'",
+                state = ExecutionState.FAILED
+            )
+        }
+        return runCommand(
             context = context,
-            command = "DEBIAN_FRONTEND=noninteractive apt-get install -y $packageName",
+            command = "DEBIAN_FRONTEND=noninteractive apt-get install -y ${shellSingleQuote(trimmed)}",
             requiresSudo = true,
             timeoutSeconds = 120,
         )
+    }
 
     /**
      * Add an extra apt repository source and update the package list.
      */
-    suspend fun addAptRepository(context: Context, sourceEntry: String): CommandResult =
-        runCommand(
+    suspend fun addAptRepository(context: Context, sourceEntry: String): CommandResult {
+        val trimmed = sourceEntry.trim()
+        val hasControlChars = trimmed.any { it == '\n' || it == '\r' || it == '\u0000' }
+        val isDebLine = trimmed.startsWith("deb ") || trimmed.startsWith("deb-src ")
+        if (trimmed.isEmpty() || hasControlChars || !isDebLine) {
+            return CommandResult(
+                success = false,
+                output = null,
+                error = "Invalid APT source line: must be a single-line 'deb ...' or 'deb-src ...' entry",
+                state = ExecutionState.FAILED
+            )
+        }
+        return runCommand(
             context = context,
-            command = "echo \"$sourceEntry\" >> /etc/apt/sources.list.d/wscanplus.list && apt-get update",
+            command = "printf '%s\\n' ${shellSingleQuote(trimmed)} >> /etc/apt/sources.list.d/wscanplus.list && apt-get update",
             requiresSudo = true,
             timeoutSeconds = 60,
         )
+    }
 
     /**
      * Setup script that installs all tools needed by wscan+ in the Linux environment.
@@ -1037,9 +1162,13 @@ object LinuxEnvironmentService {
 
     // ── Internal Helpers & Sanitizers ─────────────────────────────────────────
 
+    private fun shellSingleQuote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
+
     /**
      * Validates and safely escapes an individual command-line argument.
-     * Enforces strict rejection of command chaining, subshell evaluation, and injection characters.
+     * Enforces strict rejection of command chaining, subshell evaluation, and injection characters,
+     * and single-quotes any argument containing whitespace, quotes, globs, tildes, or other shell-active characters.
      */
     fun validateAndEscapeArgument(arg: String): String {
         require(!arg.contains("\u0000") && !arg.contains("\n") && !arg.contains("\r")) {
@@ -1049,10 +1178,11 @@ object LinuxEnvironmentService {
         if (dangerousPattern.containsMatchIn(arg)) {
             throw IllegalArgumentException("Argument contains prohibited shell control characters: $arg")
         }
-        return if (arg.contains(" ") || arg.contains("\t") || arg.isBlank()) {
-            "'" + arg.replace("'", "'\\''") + "'"
-        } else {
+        val safeUnquotedToken = Regex("""^[a-zA-Z0-9._:/@=-]+$""")
+        return if (safeUnquotedToken.matches(arg)) {
             arg
+        } else {
+            shellSingleQuote(arg)
         }
     }
 

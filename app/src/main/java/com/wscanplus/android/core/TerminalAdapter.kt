@@ -96,6 +96,8 @@ class AvfVmTerminalAdapter : TerminalAdapter {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var discoveredTtydEndpoint: String? = null
     private var inFlightJob: Job? = null
+    private var activeNsdManager: NsdManager? = null
+    private var activeNsdListener: NsdManager.DiscoveryListener? = null
 
     companion object {
         private const val TAG = "AvfVmTerminalAdapter"
@@ -220,7 +222,20 @@ class AvfVmTerminalAdapter : TerminalAdapter {
 
     override suspend fun disconnect() {
         cancel()
+        stopTtydDiscovery()
         transitionTo(TerminalConnectionState.IDLE)
+    }
+
+    private fun stopTtydDiscovery() {
+        val mgr = activeNsdManager
+        val listener = activeNsdListener
+        activeNsdManager = null
+        activeNsdListener = null
+        if (mgr != null && listener != null) {
+            try {
+                mgr.stopServiceDiscovery(listener)
+            } catch (_: Exception) {}
+        }
     }
 
     private fun transitionTo(newState: TerminalConnectionState) {
@@ -232,11 +247,13 @@ class AvfVmTerminalAdapter : TerminalAdapter {
     }
 
     private fun discoverTtydService(context: Context) {
+        stopTtydDiscovery()
         try {
             val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
                     Log.w(TAG, "NSD discovery start failed: $errorCode")
+                    stopTtydDiscovery()
                 }
                 override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
                 override fun onDiscoveryStarted(serviceType: String?) {
@@ -255,6 +272,7 @@ class AvfVmTerminalAdapter : TerminalAdapter {
                                         val endpoint = "http://$host:$port"
                                         discoveredTtydEndpoint = endpoint
                                         _events.tryEmit(TerminalEvent.EndpointDiscovered(endpoint, resolved.serviceName ?: "ttyd"))
+                                        stopTtydDiscovery()
                                     }
                                 }
                             })
@@ -263,9 +281,12 @@ class AvfVmTerminalAdapter : TerminalAdapter {
                 }
                 override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
             }
+            activeNsdManager = nsd
+            activeNsdListener = listener
             nsd.discoverServices(SERVICE_TYPE_TTYD, NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (e: Exception) {
             Log.w(TAG, "NSD discovery unavailable: ${e.message}")
+            stopTtydDiscovery()
         }
     }
 }

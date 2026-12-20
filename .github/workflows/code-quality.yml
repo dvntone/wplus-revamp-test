@@ -413,7 +413,7 @@ jobs:
     if: >
       github.ref == 'refs/heads/main' &&
       needs.android-quality.result == 'success' &&
-      needs.windows-quality.result == 'success'
+      (needs.windows-quality.result == 'success' || needs.windows-quality.result == 'skipped')
     needs: [android-quality, windows-quality]
 
     steps:

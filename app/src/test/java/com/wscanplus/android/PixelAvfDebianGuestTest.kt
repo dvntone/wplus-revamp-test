@@ -103,4 +103,185 @@ class PixelAvfDebianGuestTest {
             result.stderr!!.contains("Android host shell was not substituted")
         )
     }
+
+    @Test
+    fun `executeGuestCommand rejects multiline command injection and invalid hostnames`() = runBlocking {
+        val multilineRes = PixelAvfDebianGuest.executeGuestCommand(
+            context = mockContext,
+            command = "id\nEXEC whoami",
+            host = "127.0.0.1",
+            port = 8766
+        )
+        assertFalse(multilineRes.success)
+        assertEquals(400, multilineRes.exitCode)
+        assertEquals("VALIDATION", multilineRes.executionChannel)
+
+        val badHostRes = PixelAvfDebianGuest.executeGuestCommand(
+            context = mockContext,
+            command = "id",
+            host = "127.0.0.1; id",
+            port = 8766
+        )
+        assertFalse(badHostRes.success)
+        assertEquals(400, badHostRes.exitCode)
+        assertEquals("VALIDATION", badHostRes.executionChannel)
+    }
+
+    @Test
+    fun `executeGuestCommand succeeds against authenticated loopback Debian guest daemon`() = runBlocking {
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val worker = Thread {
+                server.accept().use { sock ->
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    val writer = java.io.PrintWriter(sock.getOutputStream(), true)
+                    val authLine = reader.readLine()
+                    if (authLine == "AUTH fake_token_for_avf_testing_123") {
+                        writer.println("AUTH_OK")
+                        val execLine = reader.readLine()
+                        if (execLine != null && execLine.startsWith("EXEC ")) {
+                            writer.println("PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"")
+                            writer.println("ID=debian")
+                            writer.println("EXIT_CODE:0")
+                        }
+                    } else {
+                        writer.println("AUTH_FAILED")
+                    }
+                }
+            }
+            worker.start()
+
+            val res = PixelAvfDebianGuest.executeGuestCommand(
+                context = mockContext,
+                command = "cat /etc/os-release",
+                host = "127.0.0.1",
+                port = port,
+                timeoutSeconds = 3
+            )
+            worker.join(3000)
+
+            assertTrue("Authenticated Debian daemon response must succeed", res.success)
+            assertEquals(0, res.exitCode)
+            assertTrue("Debian identity in stdout must mark verifiedDebianEnvironment", res.verifiedDebianEnvironment)
+            assertEquals("AVF_GUEST_AGENT", res.executionChannel)
+            assertTrue(res.stdout.contains("ID=debian"))
+        }
+    }
+
+    @Test
+    fun `executeGuestCommand fails closed on AUTH_FAILED and missing EXIT_CODE trailer`() = runBlocking {
+        // 1. AUTH_FAILED -> 401
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val worker = Thread {
+                server.accept().use { sock ->
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    val writer = java.io.PrintWriter(sock.getOutputStream(), true)
+                    reader.readLine()
+                    writer.println("AUTH_FAILED")
+                }
+            }
+            worker.start()
+
+            val res = PixelAvfDebianGuest.executeGuestCommand(
+                context = mockContext,
+                command = "id",
+                host = "127.0.0.1",
+                port = port,
+                timeoutSeconds = 3
+            )
+            worker.join(3000)
+
+            assertFalse(res.success)
+            assertEquals(401, res.exitCode)
+            assertFalse(res.verifiedDebianEnvironment)
+        }
+
+        // 2. Abrupt EOF without EXIT_CODE: must NOT report success=true / exitCode=0
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val worker = Thread {
+                server.accept().use { sock ->
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    val writer = java.io.PrintWriter(sock.getOutputStream(), true)
+                    reader.readLine()
+                    writer.println("AUTH_OK")
+                    reader.readLine()
+                    writer.println("partial output before disconnect")
+                    // Close without EXIT_CODE:
+                }
+            }
+            worker.start()
+
+            val res = PixelAvfDebianGuest.executeGuestCommand(
+                context = mockContext,
+                command = "id",
+                host = "127.0.0.1",
+                port = port,
+                timeoutSeconds = 3
+            )
+            worker.join(3000)
+
+            assertFalse("Truncated response without EXIT_CODE must fail", res.success)
+            assertEquals(-1, res.exitCode)
+            assertFalse(res.verifiedDebianEnvironment)
+        }
+    }
+
+    @Test
+    fun `getGuestDaemonSetupCommand creates restricted token file, PID file, PING handler, and binds localhost port 8766`() {
+        val cmd = PixelAvfDebianGuest.getGuestDaemonSetupCommand("deadbeef12345678")
+        assertTrue(cmd.contains("umask 077"))
+        assertTrue(cmd.contains("chmod 600"))
+        assertTrue(cmd.contains("daemon.pid"))
+        assertTrue(cmd.contains("PING"))
+        assertTrue(cmd.contains("PONG"))
+        assertTrue(cmd.contains("127.0.0.1"))
+        assertTrue(cmd.contains("8766"))
+    }
+
+    @Test
+    fun `pingGuestDaemon verifies authenticated PING PONG handshake and fails closed on AUTH_FAILED`() = runBlocking {
+        // 1. Valid AUTH_OK + PING -> PONG
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val worker = Thread {
+                server.accept().use { sock ->
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    val writer = java.io.PrintWriter(sock.getOutputStream(), true)
+                    if (reader.readLine() == "AUTH fake_token_for_avf_testing_123") {
+                        writer.println("AUTH_OK")
+                        if (reader.readLine() == "PING") {
+                            writer.println("PONG")
+                        }
+                    } else {
+                        writer.println("AUTH_FAILED")
+                    }
+                }
+            }
+            worker.start()
+
+            val ok = PixelAvfDebianGuest.pingGuestDaemon(mockContext, "127.0.0.1", port, timeoutMs = 2000)
+            worker.join(2000)
+            assertTrue("Authenticated PING->PONG must return true", ok)
+        }
+
+        // 2. Rejected auth must return false
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val worker = Thread {
+                server.accept().use { sock ->
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(sock.getInputStream()))
+                    val writer = java.io.PrintWriter(sock.getOutputStream(), true)
+                    reader.readLine()
+                    writer.println("AUTH_FAILED")
+                }
+            }
+            worker.start()
+
+            val ok = PixelAvfDebianGuest.pingGuestDaemon(mockContext, "127.0.0.1", port, timeoutMs = 2000)
+            worker.join(2000)
+            assertFalse("Failed auth ping must return false", ok)
+        }
+    }
 }

@@ -51,6 +51,7 @@
     <queries>
         <package android:name="com.termux" />
         <package android:name="com.tailscale.ipn" />
+        <package android:name="com.android.virtualization.terminal" />
         <package android:name="com.google.android.virtualmachine.terminal" />
         <package android:name="com.android.virtualmachine.terminal" />
         <package android:name="moe.shizuku.privileged.api" />
@@ -117,6 +118,24 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="wscan+ watchdog monitor" />
         </service>
+
+        <!-- MCP Bridge foreground service: keeps local/Tailscale MCP server reachable in background -->
+        <service
+            android:name=".service.McpBridgeService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="wscan+ authenticated MCP bridge" />
+        </service>
+
+        <!-- Periodic GitHub release update checker JobService -->
+        <service
+            android:name=".service.UpdateCheckJobService"
+            android:enabled="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <!-- USB OTG Wi-Fi adapter receiver: handles attach and detach events -->
         <receiver

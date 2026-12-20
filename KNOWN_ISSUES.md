@@ -1,105 +1,69 @@
-# wscanPLUS — Known Issues
+# wscan+ — Known Issues & Status
 
-> Last updated: 2026-03-05
-> Update this file whenever a new issue is found or an existing issue is resolved.
-> NOTE: wscanPLUS is being merged INTO wifisentry. New feature development should target the unified wifisentry repo. This repo is maintained for reference and the detection engine code.
+> Update this file whenever a new issue is discovered or verified fixed.
 
 ---
 
 ## Status Key
 - `[OPEN]` — Active issue, not yet fixed
-- `[IN PROGRESS]` — Being worked on
-- `[FIXED]` — Resolved (keep for 30 days then archive)
-- `[WONT FIX]` — Deliberate decision not to fix
-- `[MERGE TARGET]` — Will be resolved by the wifisentry merge
+- `[PARTIAL]` — Code fix implemented and unit-tested; live hardware/CI runtime confirmation still required
+- `[FIXED]` — Verified fixed with local test evidence
+- `[WONT FIX]` — Hardware/platform limitation
 
 ---
 
-## Critical — CI / Build
+## Recently Resolved (Security, Tailscale MCP & AVF Connectivity)
 
-### KI-W001 [OPEN] All Recent CI Runs Show `action_required`
-- **Affected:** `.github/workflows/` — all workflows on `main`
-- **Symptom:** "Needs Attention – Notify on Blocked / Failing Checks" workflow fires repeatedly, concluding `action_required`.
-- **Root cause:** Likely a protected branch rule or required status check that is failing, causing the notification workflow to loop.
-- **Impact:** Unclear if Android and Windows builds are passing. Last confirmed Android build was on branch `copilot/optimize-file-structure-and-troubleshoot`, not main.
-- **Fix needed:** Inspect the blocked checks. Resolve the underlying failing status check on main.
+### KI-001 [FIXED] Broken `gradlew` Shell Wrapper Ignored CLI Arguments
+- **Affected:** `/gradlew`
+- **Root cause:** Stray backslash escape (`\;`) in `save()` caused GNU `sed` to fail and drop all Gradle arguments, silently running `:help` with exit code `0`.
+- **Resolution:** Fixed `sed` script syntax; verified `./gradlew :app:testDebugUnitTest --rerun-tasks` executes all 98 tests across 11 suites and `./gradlew :app:assembleDebug` builds the APK.
 
-### KI-W002 [OPEN] SonarCloud Failing on Feature Branch
-- **Affected:** `copilot/optimize-file-structure-and-troubleshoot` branch
-- **Symptom:** SonarCloud analysis concludes `failure`; Code Quality Gate also failing.
-- **Root cause:** Likely missing `SONAR_TOKEN` secret or misconfigured `sonar-project.properties`.
-- **Fix needed:** Verify `SONAR_TOKEN` secret and `SONAR_ORGANIZATION` variable in repo settings.
+### KI-002 [FIXED] Unauthenticated `/mcp` Tool Calls, Query-String Token Acceptance & Wildcard/Reflected CORS
+- **Affected:** `AgentMcpServer.kt`
+- **Root cause:** Several `/mcp` `tools/call` operations bypassed Bearer token checks, URL query strings accepted `?token=`, remote mode reflected arbitrary `Origin` headers, and HTTP parsing used unbounded `BufferedReader`/`CharArray(contentLength)`.
+- **Resolution:** Enforced constant-time Bearer token auth on all `/mcp` `tools/call` operations, removed query-string token acceptance, restricted CORS strictly to loopback origins, and replaced HTTP parsing with bounded byte-accurate `BufferedInputStream` reading (`413`/`414`/`431`). Verified by live loopback socket tests in `AgentMcpServerTest`.
 
----
+### KI-003 [FIXED] Secret Decryption Fallthrough & Legacy Hex Token Corruption
+- **Affected:** `AppPreferences.kt`
+- **Root cause:** Failed `enc:v1:` decryption fell through to return raw ciphertext, legacy Base64 heuristic decoded 32-char hex tokens as Base64, and AndroidKeyStore failure silently degraded to an ephemeral RAM key on Android runtimes.
+- **Resolution:** Fails closed to fallback on decryption error, skips Base64 decoding on hex tokens and known key prefixes, and restricts the ephemeral key fallback strictly to non-Android JVM tests. Verified in `AppPreferencesTest`.
 
-## High Priority — Hardware / Platform Limitations
+### KI-004 [FIXED] Android 17 AVF Terminal Package Mismatch, Guest Protocol & Supervision Hardening
+- **Affected:** `IntegrationsManager.kt`, `LinuxEnvironmentService.kt`, `PixelAvfDebianGuest.kt`, `TerminalAdapter.kt`, `AndroidManifest.xml`, `scripts/avf_guest_daemon.py`
+- **Root cause:** Android 17 Pixel AVF Linux Terminal uses package `com.android.virtualization.terminal`; `PixelAvfDebianGuest` previously defaulted `exitCode = 0` on abrupt socket close, lacked explicit `AUTH_OK` / `PING` liveness / single-line validation, `AvfVmTerminalAdapter` leaked `NsdManager.DiscoveryListener` on reconnect, and the guest daemon lacked restart supervision.
+- **Resolution:** Prioritized `com.android.virtualization.terminal`, added `PING`->`PONG` liveness, bounded exponential backoff `--supervise` mode, atomic `0600` PID/state files, `--install-systemd` unit generator, non-symlink `/mnt/shared/Download/wscanplus/token` fallback, and NSD listener cleanup. Verified via loopback tests in `PixelAvfDebianGuestTest` and Python daemon smoke test.
 
-### KI-W003 [WONT FIX] Most Integrated WiFi Chips Cannot Enter Monitor Mode on Windows
-- **Affected:** `windows/WscanPlus/Capture/WlanHelperService.cs`
-- **Symptom:** `WlanHelper.exe` returns error code 50 (unsupported) on most integrated adapters.
-- **Decision:** This is a hardware limitation, not a code bug. The app requires a compatible external USB adapter (e.g., Alfa AWUS036NHA, TP-Link TL-WN722N v1) for Windows monitor mode.
-- **User guidance:** Document clearly in README. Show hardware requirements during `SetupPage`.
+### KI-005 [FIXED] Shell Argument Escaping, `pkill` Exposure & Session PID Guessing
+- **Affected:** `LinuxEnvironmentService.kt`, `AgentMcpServer.kt`, `IntegrationsScreen.kt`
+- **Root cause:** `pkill` remained in `ALLOWED_SECURITY_BINARIES`, `validateAndEscapeArgument` left globs/quotes/tildes unquoted, `startToolSession` guessed PIDs via `ps -C`, and remote MCP clients lacked permission-mode isolation or session lifecycle controls.
+- **Resolution:** Removed `pkill`, single-quoted shell-active arguments, captured exact child PID (`$!`), added `McpPermissionMode` (`READ_ONLY` / `GUARDED` / `FULL`), token rotation (`rotateMcpAuthToken`), and remote session MCP/REST/UI controls. Verified in `LinuxEnvironmentServiceTest` and `AgentMcpServerTest`.
 
-### KI-W004 [OPEN] WSL2 Setup Is High Friction
-- **Affected:** `windows/WscanPlus/Capture/Wsl2BridgeService.cs`
-- **Symptom:** Enabling WSL2 monitor mode via `airodump-ng` requires: WSL2 installation, custom kernel with 802.11 drivers, `usbipd-win` for USB passthrough. This is documented as "a significant setup burden."
-- **Impact:** Most Windows users cannot use the WSL2 capture path without guided setup.
-- **Fix needed:** The `SetupPage` must detect WSL2 state and walk the user through each step. Alternatively, fall back gracefully to Npcap-only mode.
-
-### KI-W005 [OPEN] Nexmon Scanner Limited to ~6 Phone Models
-- **Affected:** `android/app/src/main/java/com/wscanplus/android/service/NexmonScanner.kt`
-- **Symptom:** Nexmon firmware patching only works on: Galaxy S7, S8, S9, S10 (ARM64 with Broadcom chip). Other devices silently fall through to next scanner tier.
-- **Status:** This is expected behavior — the scanner chain handles fallback. But if Nexmon init fails loudly (exception vs. silent fail), it must be caught and logged.
-- **Fix needed:** Verify `NexmonScanner` throws a typed exception on unsupported hardware (not a crash). Confirm `WatchdogService` catches it and promotes to next tier.
+### KI-011 [FIXED] Wi-Fi Scan Readiness Blindness, OWE Misclassification & 6 GHz Count Bug
+- **Affected:** `WifiDiagnostics.kt`, `EnrichedScanData.kt`, `StandardWifiScanner.kt`, `ScanCoordinator.kt`
+- **Root cause:** `StandardWifiScanner` did not check Android 9+ global `LocationManager.isLocationEnabled()` (causing silent empty scan results mislabeled as throttling), `EnrichedScanParser` flagged OWE Enhanced Open as unencrypted open and lacked API 33+ `securityTypes`/MLO fields, and `ScanCoordinator` compared `band == "6 GHz"` against `"6 GHz (Wi-Fi 6E/7)"` (always counting 0).
+- **Resolution:** Added `WifiDiagnostics` (readiness guard, capability tier, per-BSSID `ScanResult.timestamp` staleness tracking, and `/api/wifi/diagnostics` / `wscan_wifi_diagnostics`), fixed OWE/Enterprise/IBSS classification + API 33+ fields, and fixed 6 GHz band counting. Verified in `WifiDiagnosticsTest`.
 
 ---
 
-## Medium Priority — Detection
+## Active / Open Issues & Platform Limitations
 
-### KI-W006 [OPEN] No Active Deauth Detection Against This Device
-- **Affected:** `android/app/.../AttackHeuristics.kt`
-- **Symptom:** Deauth flood detection counts frames globally (15+ frames/10s). Does not specifically detect deauth frames targeting this device's MAC address.
-- **Impact:** A targeted deauth attack on this device could be missed if overall frame count is low.
-- **Fix needed:** Add targeted deauth check: deauth frame where destination MAC == this device's MAC = HIGH severity alert regardless of frame count.
+### KI-006 [PARTIAL] Live Pixel 10 Pro XL (Android 17) + Tailscale + AVF Hardware Verification
+- **Affected:** End-to-end runtime path (`Remote MCP Client -> Tailscale -> wscan+ McpBridgeService -> AVF Debian port 8766`)
+- **Status:** All code paths and loopback socket protocols pass automated JVM tests, and `McpBridgeService` keeps the listener alive as a ForegroundService. Live verification on a physical Pixel 10 Pro XL connected to a real Tailnet with Android Terminal port-forwarding enabled is **BLOCKED** inside this headless build environment and must be tested on-device.
 
-### KI-W007 [OPEN] No GPS Context in Threat Analysis
-- **Affected:** Android threat logging, AI analysis
-- **Symptom:** Threat logs record BSSID/SSID/severity but not GPS coordinates. AI analysis cannot use location to reduce false positives.
-- **Note:** This will be resolved in the wifisentry merge, which has GPS infrastructure.
+### KI-007 [PARTIAL] GitHub Actions CI & SonarCloud Workflows
+- **Affected:** `.github/workflows/android.yml`, `.github/workflows/code-quality.yml`, `.github/workflows/sonarcloud.yml`
+- **Status:** Added `fix/**` trigger to `android.yml` and guarded missing `windows/` checks in `code-quality.yml` behind manual `workflow_dispatch`. Live GitHub Actions execution and `SONAR_TOKEN` secret configuration cannot be verified until pushed to GitHub.
 
-### KI-W008 [OPEN] Firebase Sync Unverified
-- **Affected:** `android/app/.../FirebaseSyncService.kt`
-- **Symptom:** Firebase sync code exists but `google-services.json` in repo is a placeholder. Real credentials must be provided by user.
-- **Fix needed:** Document clearly that Firebase sync requires user to provide their own `google-services.json`. The app must function fully without it.
+### KI-008 [OPEN] Firebase Sync Uses Placeholder Configuration
+- **Affected:** `app/google-services.json`, `FirebaseSyncService.kt`
+- **Status:** Repository ships a placeholder `google-services.json`. Cloud sync requires supplying real Firebase credentials; local Room database and WIDS detection function without it.
 
----
+### KI-009 [WONT FIX] Nexmon Monitor Mode Hardware Restriction
+- **Affected:** `NexmonScanner.kt`
+- **Status:** Nexmon firmware patching applies only to specific legacy Broadcom devices. Pixel and modern Android devices fall back automatically through `ScanCoordinator`.
 
-## Low Priority
-
-### KI-W009 [OPEN] `CompanionClient.kt` Port Hardcoded to 9000
-- **Affected:** `android/app/.../CompanionClient.kt`
-- **Symptom:** Android companion relay connects to Windows host on port 9000, hardcoded.
-- **Fix needed:** Make port configurable via `AppPreferences`. Default 9000 is fine, but must be changeable for networks where port 9000 is blocked.
-
-### KI-W010 [OPEN] No Scan History Export on Android
-- **Affected:** `android/app/.../DataExporter.kt`
-- **Symptom:** `DataExporter` appears to support CSV and Wireshark-compatible formats but export trigger from UI is unverified.
-- **Fix needed:** Confirm export works end-to-end from `AlertsScreen` UI to file system. Test on Android 10+.
-
----
-
-## Merge Targets (Resolved by wifisentry Merge)
-
-These issues will be resolved when wscanPLUS scanner/detection code is merged into wifisentry:
-
-| Issue | Resolution in wifisentry merge |
-|---|---|
-| KI-W007 (no GPS) | wifisentry has GPS + WiGLE infrastructure |
-| KI-W004 (WSL2 friction) | wifisentry onboarding wizard will cover this |
-| KI-W008 (Firebase) | wifisentry uses MongoDB primary, Firebase optional |
-
----
-
-## Archive (Resolved > 30 Days)
-
-_Nothing archived yet._
+### KI-010 [OPEN] Targeted Per-Device Deauth & Configurable Companion Port
+- **Affected:** `AttackHeuristics.kt`, `CompanionClient.kt`
+- **Status:** Deauth detection currently tracks frame burst counts globally rather than filtering specifically by local station MAC; `CompanionClient` port remains defaulted to `9000`.
