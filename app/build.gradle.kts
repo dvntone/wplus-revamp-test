@@ -51,7 +51,9 @@ android {
                     load(keystoreFile.inputStream())
                 }
                 signingConfig = signingConfigs.create("release") {
-                    storeFile = file(keystoreProps["storeFile"] as String)
+                    // Relative to the repo root, next to keystore.properties. Plain file()
+                    // would resolve against app/, where CI never writes the keystore.
+                    storeFile = rootProject.file(keystoreProps["storeFile"] as String)
                     storePassword = keystoreProps["storePassword"] as String
                     keyAlias = keystoreProps["keyAlias"] as String
                     keyPassword = keystoreProps["keyPassword"] as String
@@ -81,6 +83,11 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    constraints {
+        implementation(libs.androidx.fragment) {
+            because("Firebase pulls in fragment 1.1.0, which breaks ActivityResult APIs and fails lintVitalRelease")
+        }
+    }
 
     val composeBom = platform(libs.compose.bom)
     implementation(composeBom)

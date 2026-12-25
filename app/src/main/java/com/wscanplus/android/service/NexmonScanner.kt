@@ -1,5 +1,6 @@
 package com.wscanplus.android.service
 
+import android.annotation.SuppressLint
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.util.Log
@@ -68,6 +69,8 @@ class NexmonScanner(
      * The monitor mode enable command varies by device; the nexutil flag `-s0x613`
      * enables monitor mode with radiotap headers on most supported chips.
      */
+    // SecurityException is handled by the catch (Exception) around the Wi-Fi calls.
+    @SuppressLint("MissingPermission")
     override suspend fun scan(): List<ScanResult> = withContext(Dispatchers.IO) {
         if (!enableMonitorMode()) {
             Log.w(TAG, "Failed to enable Nexmon monitor mode")

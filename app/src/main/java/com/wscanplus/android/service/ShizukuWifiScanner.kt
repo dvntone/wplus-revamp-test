@@ -1,5 +1,6 @@
 package com.wscanplus.android.service
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.wifi.ScanResult
 import android.util.Log
@@ -18,6 +19,8 @@ import rikka.shizuku.Shizuku
  */
 class ShizukuWifiScanner(private val context: Context) : WifiScanner {
 
+    // SecurityException is handled by the catch (Exception) around the Wi-Fi calls.
+    @SuppressLint("MissingPermission")
     override suspend fun scan(): List<ScanResult> = withContext(Dispatchers.IO) {
         if (!isPermissionGranted()) {
             Log.w(TAG, "Shizuku permission not granted; falling back")

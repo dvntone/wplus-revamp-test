@@ -1,5 +1,6 @@
 package com.wscanplus.android.service
 
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -27,6 +28,8 @@ class StandardWifiScanner(
     private val context: Context? = null
 ) : WifiScanner {
 
+    // SecurityException is handled by the catch (Exception) around the Wi-Fi calls.
+    @SuppressLint("MissingPermission")
     override suspend fun scan(): List<ScanResult> = withContext(Dispatchers.IO) {
         if (context != null) {
             val readiness = com.wscanplus.android.core.WifiDiagnostics.checkReadiness(context)

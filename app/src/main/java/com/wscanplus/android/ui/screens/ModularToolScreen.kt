@@ -227,7 +227,12 @@ fun ModularToolScreen() {
                         coroutineScope.launch {
                             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                             @Suppress("DEPRECATION")
-                            val raw = wm?.scanResults ?: emptyList()
+                            val raw = try {
+                                wm?.scanResults ?: emptyList()
+                            } catch (_: SecurityException) {
+                                // Location permission not granted (or revoked while open)
+                                emptyList()
+                            }
                             enrichedScans = raw.map { EnrichedScanParser.parse(it) }
                             isScanning = false
                         }

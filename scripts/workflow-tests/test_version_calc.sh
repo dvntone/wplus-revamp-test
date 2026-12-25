@@ -20,6 +20,12 @@ t "patch"                refs/heads/main auto    patch     auto   v1.2.3        
 t "pre_num capped 99"    refs/tags/v1.0.0-dev.150 "" ""      ""   ""            1.0.0-dev.150  10000199 dev
 # ordering guarantees: rc.99 < stable, stable < next patch bleeding
 [[ 10203699 -lt 10203900 && 10203900 -lt 10204000 ]] && echo "ok   ordering rc<stable<next-patch" || echo "FAIL ordering"
-t "patch 100 overflows into minor" refs/tags/v1.0.100 "" "" "" "" 1.0.100 10100900 release
-t "garbage tag"  refs/tags/vfoo "" "" "" "" foo 200 alpha
+t "forced release drops suffix" refs/heads/main auto auto release v1.2.3-rc.1 1.2.3 10203900 release
+# malformed or colliding versions must fail the step
+r() { if GITHUB_OUTPUT=/dev/null GITHUB_REF=$2 INPUT_VERSION=$3 BUMP_TYPE=auto FORCED_CH=auto PREV_TAG=none bash -e "$WT_TMP/calc.sh" >/dev/null 2>&1
+  then fail=$((fail+1)); echo "FAIL accepted: $1"; else pass=$((pass+1)); echo "ok   rejected: $1"; fi; }
+r "patch 100 (collides with next minor)" refs/tags/v1.0.100 ""
+r "garbage tag"           refs/tags/vfoo ""
+r "garbage input"         refs/heads/main "latest"
+r "shell in version input" refs/heads/main '1.0.0-alpha.$(id)'
 echo "== $pass passed, $fail failed"; [[ $fail -eq 0 ]]
