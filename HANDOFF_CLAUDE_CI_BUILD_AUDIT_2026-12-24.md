@@ -40,6 +40,7 @@ These are source changes committed to the branch; they have **not yet been runti
 - .NET setup, restore, build, tests, publish and verification are conditional on the solution being present.
 - When absent, the Windows summary reports **Not applicable** rather than failing because the working directory/project is missing.
 - The Windows build command was changed to PowerShell-safe logging: `--verbosity normal 2>&1 | Tee-Object ...`. This avoids the unquoted semicolon in the prior `/flp:logfile=...;verbosity=normal` argument being parsed as a PowerShell statement separator.
+- A duplicate YAML `if:` key was caught during post-push validation in the Windows output-verification step; the conditions were combined into one expression in the latest branch commit. The workflow must be revalidated after that correction.
 
 **Why:** The current Git tree contains no `windows/` paths. The Quality Gate nevertheless ran a Windows job that unconditionally restored `windows/WscanPlus.sln`, built and published from `windows/WscanPlus`. That job cannot succeed in the current repository layout.
 
