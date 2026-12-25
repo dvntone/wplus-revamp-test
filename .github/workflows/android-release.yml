@@ -472,8 +472,9 @@ jobs:
       v${{ needs.resolve.outputs.version_name }}]
     runs-on: ubuntu-latest
     needs: [resolve, validate]
-    env:
-      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    # Never publish an unsigned artifact under a release name. Configure the
+    # WSCANPLUS_RELEASE_SIGNING_ENABLED repository variable and all KEYSTORE_* secrets.
+    if: needs.validate.result == 'success' && vars.WSCANPLUS_RELEASE_SIGNING_ENABLED == 'true'
 
     steps:
       - uses: actions/checkout@v4
@@ -501,7 +502,6 @@ jobs:
 
       - name: Decode keystore
         id: keystore
-        if: env.HAS_KEYSTORE == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -509,7 +509,6 @@ jobs:
           echo "keystore_available=true" >> "$GITHUB_OUTPUT"
 
       - name: Write keystore.properties
-        if: steps.keystore.outputs.keystore_available == 'true'
         run: |
           cat > keystore.properties << EOF
           storeFile=wscanplus-release.jks
@@ -532,10 +531,12 @@ jobs:
           echo "APK: $DEST"
 
       - name: Verify APK signature
-        if: steps.keystore.outputs.keystore_available == 'true'
         run: |
-          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
-          $ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose "$APK" 2>&1 || true
+          APK=$(find app/build/outputs/apk/release -name "*.apk" -print -quit)
+          test -n "$APK"
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/build-tools" -name apksigner -type f | sort -V | tail -1)
+          test -x "$APKSIGNER"
+          "$APKSIGNER" verify --verbose "$APK"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -554,9 +555,7 @@ jobs:
       [${{ needs.resolve.outputs.channel_emoji }} ${{ needs.resolve.outputs.channel_label }}]
     runs-on: ubuntu-latest
     needs: [resolve, validate]
-    if: needs.resolve.outputs.build_aab == 'true'
-    env:
-      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    if: needs.resolve.outputs.build_aab == 'true' && vars.WSCANPLUS_RELEASE_SIGNING_ENABLED == 'true'
 
     steps:
       - uses: actions/checkout@v4
@@ -583,14 +582,12 @@ jobs:
         run: chmod +x gradlew
 
       - name: Decode keystore
-        if: env.HAS_KEYSTORE == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 --decode > wscanplus-release.jks
 
       - name: Write keystore.properties
-        if: env.HAS_KEYSTORE == 'true'
         run: |
           cat > keystore.properties << EOF
           storeFile=wscanplus-release.jks
