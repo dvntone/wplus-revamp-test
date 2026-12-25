@@ -119,6 +119,14 @@ jobs:
       - name: Assemble release APK
         run: ./gradlew assembleRelease --no-daemon
 
+      - name: Verify release APK signature
+        run: |
+          APK=$(find app/build/outputs/apk/release -name "*.apk" -print -quit)
+          test -n "$APK"
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/build-tools" -name apksigner -type f | sort -V | tail -1)
+          test -x "$APKSIGNER"
+          "$APKSIGNER" verify --verbose "$APK"
+
       - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
