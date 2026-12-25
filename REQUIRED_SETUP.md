@@ -6,6 +6,15 @@ The **Needs Attention** workflow will link here whenever a check is blocked.
 
 ---
 
+## 0. Billing (blocks everything)
+
+If jobs fail within seconds, with no steps and no logs, open the run page and read the
+annotation. "The job was not started because your account is locked due to a billing
+issue" must be cleared at **GitHub → Settings → Billing and licensing**; no change in
+this repository can work around it.
+
+---
+
 ## 1. Repository Secrets
 
 Configure at **Settings → Secrets and variables → Actions → Secrets**.
@@ -19,8 +28,9 @@ Configure at **Settings → Secrets and variables → Actions → Secrets**.
 | `KEYSTORE_KEY_ALIAS` | Optional* | Alias of the signing key inside the keystore | The `-alias` value from `keytool -genkey` |
 | `KEYSTORE_KEY_PASSWORD` | Optional* | Password for the individual key | Often the same as the store password |
 
-> **\*Optional** — without these, the pipeline produces an **unsigned debug APK** which works
-> for sideloading but cannot be uploaded to the Play Store.  
+> **\*Optional** — debug APKs (Android CI / Code Quality Gate artifacts) never need these and
+> can be sideloaded. Without them the *release* APK is **unsigned**: Android will not
+> install it, and `android-release.yml` refuses to create a GitHub Release from it.  
 > Generate a new keystore with:
 > ```bash
 > keytool -genkey -v -keystore wscanplus-release.jks \
@@ -42,6 +52,7 @@ Configure at **Settings → Secrets and variables → Actions → Variables**.
 | Variable | Required? | Value | Purpose |
 |---|---|---|---|
 | `SONAR_ORGANIZATION` | **Required** for SonarCloud | Your SonarCloud org slug (e.g. `dvntone`) | Identifies your org in SonarCloud project keys |
+| `SONAR_PROJECT_KEY` | Optional | SonarCloud project key (e.g. `dvntone_wscanPLUS`) | Defaults to `<owner>_<repo>` (SonarCloud's auto-import format, here `dvntone_wplus-revamp-test`). Set it if the project was imported under another key |
 
 ---
 
@@ -82,15 +93,14 @@ coverage tracking with a free tier for public repositories.
 
 **One-time setup:**
 1. Visit [sonarcloud.io](https://sonarcloud.io) → **+** → **Analyze new project**.
-2. Import the `dvntone/wscanPLUS` repository.
+2. Import the `dvntone/wplus-revamp-test` repository.
 3. Choose **With GitHub Actions** as the analysis method.
 4. Copy the generated `SONAR_TOKEN` into the repository secret (§1.2 above).
 5. Set `SONAR_ORGANIZATION` to your org slug (§2 above).
 6. The `sonarcloud.yml` workflow will handle the rest.
 
 **Dashboard URL (once set up):**  
-`https://sonarcloud.io/project/overview?id=dvntone_wscanPLUS_android`  
-`https://sonarcloud.io/project/overview?id=dvntone_wscanPLUS_windows`
+`https://sonarcloud.io/project/overview?id=<SONAR_PROJECT_KEY>`
 
 ### 4.2 Reviewdog (alternative lightweight linting on PRs)
 
@@ -120,10 +130,10 @@ needing to ask you first:
 
 | Workflow file | Trigger | Needs secrets | Purpose |
 |---|---|---|---|
-| `android.yml` | push/PR to `android/` | None | Build + unit test debug APK |
+| `android.yml` | push/PR touching `app/`, `gradle/` or build files | None | Build + unit test debug APK |
 | `windows.yml` | push/PR to `windows/` | None | Build + unit test .NET solution |
 | `android-release.yml` | version tags / manual | `KEYSTORE_*` (optional) | Full release pipeline: sign APK, create GitHub Release |
-| `code-quality.yml` | every push/PR | None | ktlint, Android Lint, .NET WarningLevel 5, publish check |
+| `code-quality.yml` | every push/PR | None | compile, Android Lint, ktlint, unit tests, debug APK, workflow script tests |
 | `sonarcloud.yml` | every push/PR | `SONAR_TOKEN`, `SONAR_ORGANIZATION` | Deep static analysis + security hotspot detection |
 | `notify-waiting.yml` | other workflows fail | `pull-requests: write` token | Post PR/issue notification when action is required |
 

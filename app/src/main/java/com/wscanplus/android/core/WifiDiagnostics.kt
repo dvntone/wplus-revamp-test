@@ -264,7 +264,7 @@ object WifiDiagnostics {
         }
 
         val supports5Ghz = try { wm?.is5GHzBandSupported == true } catch (_: Exception) { false }
-        val supports6Ghz = if (api >= Build.VERSION_CODES.R) {
+        val supports6Ghz = if (api >= Build.VERSION_CODES.R && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try { wm?.is6GHzBandSupported == true } catch (_: Exception) { false }
         } else false
         val supportsRtt = try {

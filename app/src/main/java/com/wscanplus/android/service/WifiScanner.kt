@@ -1,6 +1,7 @@
 package com.wscanplus.android.service
 
 import android.net.wifi.ScanResult
+import android.os.Build
 
 /** Common interface for all Wi-Fi scanner backends. */
 interface WifiScanner {
@@ -19,22 +20,18 @@ object ScanResultCompat {
         frequency: Int,
         capabilities: String = "[WPA2-PSK-CCMP][ESS]"
     ): ScanResult {
-        return try {
-            val sr = ScanResult::class.java.getDeclaredConstructor().newInstance()
-            sr.BSSID = bssid
-            sr.SSID = ssid
-            sr.level = level
-            sr.frequency = frequency
-            sr.capabilities = capabilities
-            sr
-        } catch (_: Exception) {
-            ScanResult().apply {
-                BSSID = bssid
-                SSID = ssid
-                this.level = level
-                this.frequency = frequency
-                this.capabilities = capabilities
-            }
+        // The no-arg constructor is public API only from Android 11 (API 30).
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ScanResult()
+        } else {
+            ScanResult::class.java.getDeclaredConstructor().newInstance()
+        }
+        return result.apply {
+            BSSID = bssid
+            SSID = ssid
+            this.level = level
+            this.frequency = frequency
+            this.capabilities = capabilities
         }
     }
 }

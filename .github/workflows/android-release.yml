@@ -87,7 +87,7 @@ on:
       create_release:
         description: "Create a GitHub Release draft"
         required: false
-        default: "false"
+        default: false
         type: boolean
 
 concurrency:
@@ -121,7 +121,7 @@ jobs:
       # ── Step A: fetch previous release from GitHub ──────────────────────
       - name: Fetch previous release (for auto-bump)
         id: prev
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             // We need the most recent release AND the most recent pre-release
@@ -134,7 +134,8 @@ jobs:
             });
 
             // Sort by published_at descending (newest first).
-            const sorted = releases.sort(
+            // Unpublished drafts are not a "previous release".
+            const sorted = releases.filter(r => !r.draft).sort(
               (a, b) => new Date(b.published_at || b.created_at) -
                         new Date(a.published_at || a.created_at)
             );
@@ -215,7 +216,6 @@ jobs:
           # ════════════════════════════════════════════════════════════════
           # STEP 1 – decide the raw version string
           # ════════════════════════════════════════════════════════════════
-          AUTO_BUMPED="false"
           BUMP_DESC="(version from tag/input)"
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -228,7 +228,6 @@ jobs:
 
           else
             # ── Auto-bump from the previous release ──────────────────────
-            AUTO_BUMPED="true"
             BUMP_TYPE="${BUMP_TYPE:-auto}"
             FORCED_CH="${FORCED_CH:-auto}"
 
@@ -306,6 +305,17 @@ jobs:
                   ;;
               esac
             fi
+          fi
+
+          # build_channel=release on a bump means a plain X.Y.Z, not X.Y.Z-release.N
+          VERSION="$(sed -E 's/-release\.[0-9]+$//' <<< "${VERSION}")"
+
+          # Reject anything malformed: it would otherwise become versionCode
+          # 200 (v0.0.0-alpha), and the value is reused in later shell steps.
+          # MINOR/PATCH above 99 would collide with the next slot's versionCode.
+          if ! [[ "${VERSION}" =~ ^[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}(-(rc|beta|alpha|dev|bleeding)\.?[0-9]*)?$ ]]; then
+            echo "::error::Invalid version '${VERSION}'. Expected X.Y.Z or X.Y.Z-<rc|beta|alpha|dev|bleeding>.N with each part 0-99."
+            exit 1
           fi
 
           echo "Resolved version: ${VERSION}"
@@ -423,9 +433,9 @@ jobs:
     needs: resolve
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           java-version: "17"
           distribution: temurin
@@ -455,7 +465,7 @@ jobs:
 
       - name: Upload lint report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: >-
             android-lint-${{ needs.resolve.outputs.channel }}-${{ needs.resolve.outputs.version_name }}
@@ -472,13 +482,15 @@ jobs:
       v${{ needs.resolve.outputs.version_name }}]
     runs-on: ubuntu-latest
     needs: [resolve, validate]
+    outputs:
+      signed: ${{ steps.keystore.outputs.keystore_available }}
     env:
       HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           java-version: "17"
           distribution: temurin
@@ -510,13 +522,21 @@ jobs:
 
       - name: Write keystore.properties
         if: steps.keystore.outputs.keystore_available == 'true'
+        env:
+          KS_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
+          KS_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+          KS_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+        # Secrets come in via env and are written with printf so characters
+        # like $ or ` in a password are not expanded by the shell, and
+        # backslashes are doubled because java.util.Properties.load() treats
+        # them as escapes ("ab\cd" would otherwise load as "abcd").
         run: |
-          cat > keystore.properties << EOF
-          storeFile=wscanplus-release.jks
-          storePassword=${{ secrets.KEYSTORE_STORE_PASSWORD }}
-          keyAlias=${{ secrets.KEYSTORE_KEY_ALIAS }}
-          keyPassword=${{ secrets.KEYSTORE_KEY_PASSWORD }}
-          EOF
+          {
+            echo "storeFile=wscanplus-release.jks"
+            printf 'storePassword=%s\n' "${KS_STORE_PASSWORD//\\/\\\\}"
+            printf 'keyAlias=%s\n' "${KS_KEY_ALIAS//\\/\\\\}"
+            printf 'keyPassword=%s\n' "${KS_KEY_PASSWORD//\\/\\\\}"
+          } > keystore.properties
 
       - name: Assemble release APK
         run: |
@@ -535,10 +555,19 @@ jobs:
         if: steps.keystore.outputs.keystore_available == 'true'
         run: |
           APK=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
-          $ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose "$APK" 2>&1 || true
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          # Newest installed stable build-tools (skip -rc/-preview dirs).
+          APKSIGNER=$(find "$SDK_DIR/build-tools" -mindepth 2 -maxdepth 2 -name apksigner \
+            -not -path '*/build-tools/*-*/*' | sort -V | tail -1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under $SDK_DIR/build-tools"
+            exit 1
+          fi
+          echo "Using $APKSIGNER"
+          "$APKSIGNER" verify --verbose "$APK"
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: >-
             wscanplus-apk-${{ needs.resolve.outputs.channel }}-${{ needs.resolve.outputs.version_name }}
@@ -559,9 +588,9 @@ jobs:
       HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           java-version: "17"
           distribution: temurin
@@ -591,13 +620,21 @@ jobs:
 
       - name: Write keystore.properties
         if: env.HAS_KEYSTORE == 'true'
+        env:
+          KS_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
+          KS_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+          KS_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+        # Secrets come in via env and are written with printf so characters
+        # like $ or ` in a password are not expanded by the shell, and
+        # backslashes are doubled because java.util.Properties.load() treats
+        # them as escapes ("ab\cd" would otherwise load as "abcd").
         run: |
-          cat > keystore.properties << EOF
-          storeFile=wscanplus-release.jks
-          storePassword=${{ secrets.KEYSTORE_STORE_PASSWORD }}
-          keyAlias=${{ secrets.KEYSTORE_KEY_ALIAS }}
-          keyPassword=${{ secrets.KEYSTORE_KEY_PASSWORD }}
-          EOF
+          {
+            echo "storeFile=wscanplus-release.jks"
+            printf 'storePassword=%s\n' "${KS_STORE_PASSWORD//\\/\\\\}"
+            printf 'keyAlias=%s\n' "${KS_KEY_ALIAS//\\/\\\\}"
+            printf 'keyPassword=%s\n' "${KS_KEY_PASSWORD//\\/\\\\}"
+          } > keystore.properties
 
       - name: Bundle release AAB
         run: |
@@ -612,7 +649,7 @@ jobs:
           mv "$SRC" "$DEST"
 
       - name: Upload AAB artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: >-
             wscanplus-aab-${{ needs.resolve.outputs.channel }}-${{ needs.resolve.outputs.version_name }}
@@ -629,24 +666,33 @@ jobs:
     if: >
       always() &&
       needs.build-apk.result == 'success' &&
+      (needs.build-aab.result == 'success' || needs.build-aab.result == 'skipped') &&
       (startsWith(github.ref, 'refs/tags/v') ||
-       inputs.create_release == 'true')
+       inputs.create_release == true)
     permissions:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      # Android refuses to install an unsigned APK, and the in-app updater
+      # offers whatever is attached here, so never publish one.
+      - name: Require a signed APK
+        if: needs.build-apk.outputs.signed != 'true'
+        run: |
+          echo "::error::Release APK is unsigned. Add the KEYSTORE_* secrets (REQUIRED_SETUP.md §1.1) before creating a release."
+          exit 1
+
+      - uses: actions/checkout@v6
 
       - name: Download APK
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: >-
             wscanplus-apk-${{ needs.resolve.outputs.channel }}-${{ needs.resolve.outputs.version_name }}
           path: dist/apk/
 
       - name: Download AAB
-        uses: actions/download-artifact@v4
-        continue-on-error: true   # skipped for alpha/dev/bleeding
+        uses: actions/download-artifact@v8
+        if: needs.build-aab.result == 'success'   # skipped for alpha/dev/bleeding
         with:
           name: >-
             wscanplus-aab-${{ needs.resolve.outputs.channel }}-${{ needs.resolve.outputs.version_name }}
@@ -731,15 +777,32 @@ jobs:
           \`\`\`
           EOF
 
-      - name: Create GitHub Release (draft)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', needs.resolve.outputs.version_name) }}
-          name: "wscan+ v${{ needs.resolve.outputs.version_name }} — ${{ needs.resolve.outputs.channel_label }}"
-          body_path: release_notes.md
-          draft: true
-          prerelease: ${{ needs.resolve.outputs.is_prerelease == 'true' }}
-          files: |
-            dist/apk/*.apk
-            dist/aab/*.aab
-            dist/build-confirmed.txt
+      # `gh` rather than a third-party action: publishing a draft created by
+      # workflow_dispatch pushes its tag, which re-runs this workflow, and that
+      # second run must not touch the release that is already public.
+      - name: Create or update GitHub Release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', needs.resolve.outputs.version_name) }}
+          TITLE: "wscan+ v${{ needs.resolve.outputs.version_name }} — ${{ needs.resolve.outputs.channel_label }}"
+          PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
+        run: |
+          shopt -s nullglob
+          files=(dist/apk/*.apk dist/aab/*.aab dist/build-confirmed.txt)
+          [ -f dist/build-confirmed.txt ] || unset 'files[-1]'
+
+          state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case "$state" in
+            false)
+              echo "::notice::Release $TAG is already published; leaving it unchanged."
+              ;;
+            true)
+              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md \
+                --prerelease="$PRERELEASE" --target "$GITHUB_SHA"
+              gh release upload "$TAG" "${files[@]}" --clobber
+              ;;
+            *)
+              gh release create "$TAG" "${files[@]}" --draft --title "$TITLE" \
+                --notes-file release_notes.md --prerelease="$PRERELEASE" --target "$GITHUB_SHA"
+              ;;
+          esac

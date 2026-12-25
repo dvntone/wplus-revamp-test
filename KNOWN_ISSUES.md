@@ -52,13 +52,23 @@
 - **Affected:** End-to-end runtime path (`Remote MCP Client -> Tailscale -> wscan+ McpBridgeService -> AVF Debian port 8766`)
 - **Status:** All code paths and loopback socket protocols pass automated JVM tests, and `McpBridgeService` keeps the listener alive as a ForegroundService. Live verification on a physical Pixel 10 Pro XL connected to a real Tailnet with Android Terminal port-forwarding enabled is **BLOCKED** inside this headless build environment and must be tested on-device.
 
-### KI-007 [PARTIAL] GitHub Actions CI & SonarCloud Workflows
-- **Affected:** `.github/workflows/android.yml`, `.github/workflows/code-quality.yml`, `.github/workflows/sonarcloud.yml`
-- **Status:** Added `fix/**` trigger to `android.yml` and guarded missing `windows/` checks in `code-quality.yml` behind manual `workflow_dispatch`. Live GitHub Actions execution and `SONAR_TOKEN` secret configuration cannot be verified until pushed to GitHub.
+### KI-012 [OPEN — owner action] GitHub Account Billing Lock Prevents Every Actions Job
+- **Affected:** all workflows
+- **Status:** Every failed job carries the annotation "The job was not started because your account is locked due to a billing issue." No job has ever executed in this repository, so there are no logs. Clear it under GitHub → Settings → Billing and licensing, then re-run.
 
-### KI-008 [OPEN] Firebase Sync Uses Placeholder Configuration
+### KI-007 [PARTIAL] GitHub Actions CI & SonarCloud Workflows
+- **Affected:** `.github/workflows/*`, `app/build.gradle.kts`
+- **Status:** Defects below are fixed and verified locally (Gradle tasks, `actionlint`, `scripts/workflow-tests/run.sh`). Live confirmation is blocked by KI-012.
+  - `google-services` plugin was applied without `google-services.json`, so every build failed.
+  - Release keystore path resolved against `app/` while CI writes it to the repo root, so signed builds could not work.
+  - Quality gate steps piped into `tee` without `pipefail` and always passed; its Windows job targeted a `windows/` tree that does not exist.
+  - Signing secrets were expanded by the shell; signature verification errors were swallowed; unsigned APKs could be released.
+  - Boolean dispatch inputs were compared with strings; malformed versions were accepted.
+- **Remaining:** ktlint and Android Lint are advisory only. `windows.yml` is dormant (no `windows/` tree). SonarCloud needs `SONAR_TOKEN` and `SONAR_ORGANIZATION`.
+
+### KI-008 [OPEN] Firebase Sync Has No Configuration
 - **Affected:** `app/google-services.json`, `FirebaseSyncService.kt`
-- **Status:** Repository ships a placeholder `google-services.json`. Cloud sync requires supplying real Firebase credentials; local Room database and WIDS detection function without it.
+- **Status:** `google-services.json` is not in the repository. Builds succeed without it, but cloud sync needs a real file; local Room database and WIDS detection function without it.
 
 ### KI-009 [WONT FIX] Nexmon Monitor Mode Hardware Restriction
 - **Affected:** `NexmonScanner.kt`

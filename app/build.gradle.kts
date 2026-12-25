@@ -5,7 +5,19 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
-    alias(libs.plugins.google.services)
+    // Applied conditionally below: the plugin fails the build when
+    // app/google-services.json is absent, and that file is user-supplied
+    // (not committed). Firebase sync is optional — see KNOWN_ISSUES KI-W008.
+    alias(libs.plugins.google.services) apply false
+}
+
+// The plugin also accepts per-variant files (src/<variant>/google-services.json).
+val hasGoogleServicesJson = file("google-services.json").exists() ||
+    fileTree("src") { include("**/google-services.json") }.files.isNotEmpty()
+if (hasGoogleServicesJson) {
+    apply(plugin = "com.google.gms.google-services")
+} else {
+    logger.lifecycle("google-services.json not found – building without Firebase config (sync disabled)")
 }
 
 android {
@@ -32,14 +44,16 @@ android {
                 "proguard-rules.pro"
             )
             // Release signing: configure via keystore.properties (not committed to VCS).
-            // See android/keystore.properties.template for the required format.
+            // See REQUIRED_SETUP.md §1.1 for the required format.
             val keystoreFile = rootProject.file("keystore.properties")
             if (keystoreFile.exists()) {
                 val keystoreProps = Properties().apply {
                     load(keystoreFile.inputStream())
                 }
                 signingConfig = signingConfigs.create("release") {
-                    storeFile = file(keystoreProps["storeFile"] as String)
+                    // Relative to the repo root, next to keystore.properties. Plain file()
+                    // would resolve against app/, where CI never writes the keystore.
+                    storeFile = rootProject.file(keystoreProps["storeFile"] as String)
                     storePassword = keystoreProps["storePassword"] as String
                     keyAlias = keystoreProps["keyAlias"] as String
                     keyPassword = keystoreProps["keyPassword"] as String
@@ -69,6 +83,11 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    constraints {
+        implementation(libs.androidx.fragment) {
+            because("Firebase pulls in fragment 1.1.0, which breaks ActivityResult APIs and fails lintVitalRelease")
+        }
+    }
 
     val composeBom = platform(libs.compose.bom)
     implementation(composeBom)
