@@ -70,12 +70,10 @@ jobs:
   release-build:
     name: Assemble release APK (signed)
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    # Set repository variable WSCANPLUS_RELEASE_SIGNING_ENABLED=true only
+    # after all KEYSTORE_* secrets are configured. Debug CI remains independent.
+    if: github.ref == 'refs/heads/main' && vars.WSCANPLUS_RELEASE_SIGNING_ENABLED == 'true'
     needs: build
-    env:
-      # Expose whether the keystore secret is configured so steps can use
-      # env.HAS_KEYSTORE in their if: conditions (secrets.* is not allowed in if:).
-      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
 
     steps:
       - name: Checkout
@@ -101,14 +99,12 @@ jobs:
           echo "License acceptance skipped (sdkmanager not found or licenses already accepted)"
 
       - name: Decode keystore
-        if: env.HAS_KEYSTORE == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 --decode > wscanplus-release.jks
 
       - name: Write keystore.properties
-        if: env.HAS_KEYSTORE == 'true'
         run: |
           cat > keystore.properties <<EOF
           storeFile=wscanplus-release.jks
