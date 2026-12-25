@@ -301,9 +301,8 @@ jobs:
 
       # ── Step 5: Verify critical files are present in published output ──────
       - name: Verify published output
-        if: steps.detect_windows.outputs.present == 'true'
+        if: steps.detect_windows.outputs.present == 'true' && steps.publish.outcome == 'success'
         id: verify
-        if: steps.publish.outcome == 'success'
         run: |
           $missing = @()
           $required = @("WscanPlus.exe", "WscanPlus.dll")
