@@ -212,11 +212,15 @@ jobs:
       - name: Build – strict warnings
         id: build_strict
         working-directory: windows
+        shell: pwsh
         run: |
           dotnet build WscanPlus.sln -c Debug --no-restore `
             /p:TreatWarningsAsErrors=false `
             /p:WarningLevel=5 `
-            /flp:logfile=build-warnings.log;verbosity=normal
+            --verbosity normal 2>&1 | Tee-Object -FilePath build-warnings.log
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
         continue-on-error: true
 
       - name: Upload build log
