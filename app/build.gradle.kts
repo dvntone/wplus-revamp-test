@@ -5,7 +5,15 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
-    alias(libs.plugins.google.services)
+}
+
+// Firebase is optional. Local Room/WIDS builds must remain reproducible when
+// a developer or CI runner has not supplied the private google-services.json.
+// The plugin is available from the root build but applied only when configured.
+if (file("google-services.json").isFile) {
+    apply(plugin = "com.google.gms.google-services")
+} else {
+    logger.lifecycle("Firebase disabled: app/google-services.json not found; local WIDS features remain available.")
 }
 
 android {

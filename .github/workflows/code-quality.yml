@@ -196,13 +196,27 @@ jobs:
         with:
           fetch-depth: 0
 
+      # This repository currently has no Windows solution. Keep the gate
+      # green-but-explicitly-not-applicable until windows/WscanPlus.sln exists.
+      - name: Detect Windows solution
+        id: detect_windows
+        shell: pwsh
+        run: |
+          $present = Test-Path "windows/WscanPlus.sln"
+          "present=$($present.ToString().ToLowerInvariant())" >> $Env:GITHUB_OUTPUT
+          if (-not $present) {
+            Write-Host "Windows quality checks skipped: windows/WscanPlus.sln is absent."
+          }
+
       - name: Setup .NET 8
+        if: steps.detect_windows.outputs.present == 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
 
       # ── Step 1: Restore packages ───────────────────────────────────────────
       - name: Restore NuGet packages
+        if: steps.detect_windows.outputs.present == 'true'
         id: restore
         working-directory: windows
         run: dotnet restore WscanPlus.sln
@@ -210,13 +224,18 @@ jobs:
 
       # ── Step 2: Build with Roslyn warnings-as-errors (strict compile check) ─
       - name: Build – strict warnings
+        if: steps.detect_windows.outputs.present == 'true'
         id: build_strict
         working-directory: windows
+        shell: pwsh
         run: |
           dotnet build WscanPlus.sln -c Debug --no-restore `
             /p:TreatWarningsAsErrors=false `
             /p:WarningLevel=5 `
-            /flp:logfile=build-warnings.log;verbosity=normal
+            --verbosity normal 2>&1 | Tee-Object -FilePath build-warnings.log
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
         continue-on-error: true
 
       - name: Upload build log
@@ -229,10 +248,12 @@ jobs:
 
       # ── Step 3: xUnit tests with coverage ─────────────────────────────────
       - name: Install coverlet global tool
+        if: steps.detect_windows.outputs.present == 'true'
         run: dotnet tool install --global coverlet.console
         continue-on-error: true
 
       - name: Run tests with coverage
+        if: steps.detect_windows.outputs.present == 'true'
         id: tests
         working-directory: windows
         run: |
@@ -257,6 +278,7 @@ jobs:
 
       # ── Step 4: Publish check (verifies whole app compiles to runnable binary) ─
       - name: Publish self-contained (release check)
+        if: steps.detect_windows.outputs.present == 'true'
         id: publish
         working-directory: windows/WscanPlus
         run: |
@@ -279,8 +301,8 @@ jobs:
 
       # ── Step 5: Verify critical files are present in published output ──────
       - name: Verify published output
+        if: steps.detect_windows.outputs.present == 'true' && steps.publish.outcome == 'success'
         id: verify
-        if: steps.publish.outcome == 'success'
         run: |
           $missing = @()
           $required = @("WscanPlus.exe", "WscanPlus.dll")
@@ -307,6 +329,14 @@ jobs:
           $tests   = "${{ steps.tests.outcome }}"
           $publish = "${{ steps.publish.outcome }}"
           $verify  = "${{ steps.verify.outcome }}"
+          $present = "${{ steps.detect_windows.outputs.present }}"
+
+          if ($present -ne "true") {
+            "summary<<EOF" | Out-File -FilePath $Env:GITHUB_OUTPUT -Append -Encoding utf8
+            "## Windows Quality Gate`n`nNot applicable: `windows/WscanPlus.sln` is not present in this repository." | Out-File -FilePath $Env:GITHUB_OUTPUT -Append -Encoding utf8
+            "EOF" | Out-File -FilePath $Env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
 
           $r = @{ success = "✅"; failure = "❌"; skipped = "⏭"; cancelled = "🚫" }
 
